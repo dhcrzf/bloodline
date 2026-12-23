@@ -155,8 +155,9 @@ pub fn diff(mut out: Vec<Line>, text: str, width: u64) {
     }
 }
 
-/// `s` without terminal color codes.
-pub fn uncolor(s: str) -> str {
+/// `raw` without terminal color codes, whose escape character `gh` may have spelled out as `^[`.
+pub fn uncolor(raw: str) -> str {
+    let s = raw.replace("^[[", "\u{1b}[")
     let out = ""
     let at: u64 = 0
     while at < s.len() {

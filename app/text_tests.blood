@@ -28,7 +28,7 @@ test "diffs name their files and mark both sides" {
 
 test "logs lose their times and colors" {
     let out: Vec<Line> = []
-    log(mut out, "Check\tTest\t2026-12-23T14:26:14.44Z ##[group]Run bun test\nCheck\tTest\t2026-12-23T14:26:14.45Z \u{1b}[31mfail\u{1b}[0m: a  b\nCheck\tTest\t2026-12-23T14:26:14.46Z ##[error]Exit code 1\n", 80)
+    log(mut out, "Check\tTest\t2026-12-23T14:26:14.44Z ##[group]Run bun test\nCheck\tTest\t2026-12-23T14:26:14.45Z \u{1b}[31mfail^[[0m: a  b\nCheck\tTest\t2026-12-23T14:26:14.46Z ##[error]Exit code 1\n", 80)
     assert shown(out) == ["Check", "Run bun test", "fail: a  b", "Exit code 1"]
     assert out[3].ink == .Del
 }
