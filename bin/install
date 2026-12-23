@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Puts bloodline in ~/.local/bin and in the app launcher, for this user only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bin/build
+install -Dm755 build/bloodline "$HOME/.local/bin/bloodline"
+install -Dm644 share/bloodline.svg "$HOME/.local/share/icons/hicolor/scalable/apps/bloodline.svg"
+mkdir -p "$HOME/.local/share/applications"
+sed "s#^Exec=.*#Exec=$HOME/.local/bin/bloodline#" share/bloodline.desktop > "$HOME/.local/share/applications/bloodline.desktop"
+echo "Installed. Open Bloodline from the app launcher, or run: bloodline"

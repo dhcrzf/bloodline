@@ -1,0 +1,504 @@
+/// The window, drawn from `App`: repositories, a list, and the selected item. Panels share one
+/// background, parted by hairlines.
+namespace bloodline
+
+const HEAD_H: f32 = 48.0
+const FOOT_H: f32 = 30.0
+const TOOLS_H: f32 = 84.0
+const REPLY_H: f32 = 48.0
+/// The side panel above its text: title, facts, buttons and pages.
+const TOP_H: f32 = 158.0
+const AIR: f32 = 8.0
+pub const ROW_H: f32 = 48.0
+pub const NAV_H: f32 = 28.0
+pub const LINE_H: f32 = 20.0
+const NAV_W: f32 = 280.0
+const PAD: f32 = 20.0
+const SIZE: f32 = 12.5
+/// Registered in `main` as the bold of the desktop's monospace font.
+pub const FACE_STRONG: u8 = ui.FACE_USER
+
+/// Where everything goes for a window size: one place, so scrolling and drawing agree.
+@derive(Copy)
+pub struct Plan {
+    /// Zero where the sidebar has no room of its own.
+    pub nav_w: f32
+    /// Zero when the side panel has taken the list's place.
+    pub list_w: f32
+    pub side_w: f32
+    pub body_h: f32
+    pub list_h: f32
+    pub lines_h: f32
+}
+
+pub fn Plan.of(s: App) -> Plan {
+    let nav_w: f32 = if s.w >= 1000.0 { NAV_W } else { 0.0 }
+    let w = s.w - nav_w
+    let open = s.picked is .Some(_)
+    let list_w = if !open { w } else if w >= 860.0 { std.f32.floor(std.f32.min(640.0, w * 0.42)) } else { 0.0 }
+    let body_h = s.h - HEAD_H - FOOT_H
+    let reply: f32 = if s.can_comment() { REPLY_H } else { 0.0 }
+    Plan { nav_w, list_w, side_w: if open { w - list_w } else { 0.0 }, body_h, list_h: std.f32.max(ROW_H, body_h - TOOLS_H), lines_h: std.f32.max(LINE_H, body_h - TOP_H - AIR - reply) }
+}
+
+/// How many characters of the 12.5-point monospace text fit in `w` points.
+fn fits(w: f32) -> u64 { if w <= 0.0 { 0 } else { (w / (SIZE * 0.6)).to_u64() } }
+
+/// How many characters a line of the side panel holds.
+pub fn Plan.side_chars(p: Plan) -> u64 { std.num.max(20, fits(p.side_w - PAD * 2.0 - 1.0)) }
+
+pub fn typing_id(t: Typing) -> ui.Id {
+    let body = ui.key("root").child("body")
+    match t {
+        .Comment => body.child("side").child("reply").child("field")
+        .Title => body.child("list").child("tools").child("find").child("title")
+        _ => body.child("list").child("tools").child("find").child("filter")
+    }
+}
+
+/// This frame's text styles.
+@derive(Copy)
+struct Type { text: ui.StyleId, strong: ui.StyleId, dim: ui.StyleId, faint: ui.StyleId, faint_right: ui.StyleId, dim_right: ui.StyleId, small: ui.StyleId, code: ui.StyleId, add: ui.StyleId, del: ui.StyleId, hunk: ui.StyleId }
+
+fn mono(size: f32, align: ui.TextAlign) -> ui.Font { ui.Font.aligned(size, ui.FACE_MONO, align) }
+
+fn ink(font: ui.Font, c: ui.Color) -> ui.Style { ui.Style { font, color: .Some(c), text_trim: .Cap, skip_text_measure: true } }
+
+fn Type.of(p: Palette, mut v: ui.View<Msg>) -> Type {
+    Type {
+        text: v.style(ink(mono(SIZE, .Left), p.text))
+        strong: v.style(ink(ui.Font.sized(SIZE, FACE_STRONG), p.text))
+        dim: v.style(ink(mono(SIZE, .Left), p.dim))
+        faint: v.style(ink(mono(SIZE, .Left), p.faint))
+        faint_right: v.style(ink(mono(SIZE, .Right), p.faint))
+        dim_right: v.style(ink(mono(SIZE, .Right), p.dim))
+        small: v.style(ink(mono(11.0, .Left), p.dim))
+        code: v.style(ink(mono(SIZE, .Left), ui.Color.over_srgb(p.bg, p.text, 0.75)))
+        add: v.style(ink(mono(SIZE, .Left), p.good))
+        del: v.style(ink(mono(SIZE, .Left), p.bad))
+        hunk: v.style(ink(mono(SIZE, .Left), p.link))
+    }
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let plan = Plan.of(s)
+    let t = Type.of(p, mut v)
+    shortcuts(s, mut v)
+    v.col("root", ui.Box { w: .Fixed(s.w), h: .Fixed(s.h), style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+        header(s, plan, t, mut v)
+        rule(p, "r0", mut v)
+        v.row("body", ui.Box { h: .Fixed(plan.body_h) }) { mut v =>
+            if plan.nav_w > 0.0 {
+                sidebar(s, plan.nav_w - 1.0, plan.body_h, t, mut v)
+                upright(p, "r1", mut v)
+            } else if s.nav {
+                sidebar(s, s.w, plan.body_h, t, mut v)
+                return
+            }
+            if plan.list_w > 0.0 { list(s, plan, t, mut v) }
+            if plan.side_w > 0.0 {
+                if plan.list_w > 0.0 { upright(p, "r2", mut v) }
+                side(s, plan, t, mut v)
+            }
+        }
+        footer(s, t, mut v)
+    }
+}
+
+fn shortcuts(s: App, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Up, ui.Mods {}, .Move(-1))
+    v.key(.Down, ui.Mods {}, .Move(1))
+    v.key(.PageUp, ui.Mods {}, .ScrollSide(-400.0))
+    v.key(.PageDown, ui.Mods {}, .ScrollSide(400.0))
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Type(.Filter))
+    if s.typing != .None { v.key(.Enter, ui.Mods {}, .Enter); return }
+    if s.asking is .Some(act) { v.key(.Enter, ui.Mods {}, .Send(act.clone())) }
+    v.key(.Char { ch: '/' }, ui.Mods {}, .Type(.Filter))
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Move(-1))
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Move(1))
+    v.key(.Char { ch: '[' }, ui.Mods {}, .NextScope(-1))
+    v.key(.Char { ch: ']' }, ui.Mods {}, .NextScope(1))
+    v.key(.Char { ch: '1' }, ui.Mods {}, .Show(.Pulls))
+    v.key(.Char { ch: '2' }, ui.Mods {}, .Show(.Issues))
+    v.key(.Char { ch: '3' }, ui.Mods {}, .Show(.Runs))
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Flip)
+    v.key(.Char { ch: 'b' }, ui.Mods {}, .Nav)
+    v.key(.Char { ch: 'd' }, ui.Mods {}, .Page(!s.page))
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .Type(.Comment))
+    v.key(.Char { ch: 'n' }, ui.Mods {}, .Type(.Title))
+    v.key(.Char { ch: 'm' }, ui.Mods {}, .Default(.Merge))
+    v.key(.Char { ch: 'a' }, ui.Mods {}, .Default(.Approve))
+    v.key(.Char { ch: 'x' }, ui.Mods {}, .Default(.Close))
+    v.key(.Char { ch: 'f' }, ui.Mods {}, .Default(.Rerun))
+    v.key(.Char { ch: 'o' }, ui.Mods {}, .Browse)
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Refresh)
+    v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
+}
+
+fn rule(p: Palette, key: str, mut v: ui.View<Msg>) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+fn upright(p: Palette, key: str, mut v: ui.View<Msg>) {
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+/// A small flat button. `on` marks the chosen one of a group, or a switch that's on.
+fn chip(p: Palette, key: str, label: str, on: bool, mut v: ui.View<Msg>, move msg: Msg) {
+    let base = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(p.raised), hover_color: .Some(p.text) }
+    let st = if on { ui.Style { bg: .Some(p.raised), color: .Some(p.text), ..base } } else { ui.Style { bg: .Some(p.bg), color: .Some(p.dim), ..base } }
+    v.button_box(key, label, .Fixed(label.len().to_f32() * 7.2 + 20.0), .Fixed(26.0), v.style(st), move msg)
+}
+
+/// How something went, told by shape as well as color: a check, a cross, a ring while it runs, a
+/// dash when it was skipped, a dot when there's nothing to tell.
+fn mark(p: Palette, key: str, state: str, mut v: ui.View<Msg>) {
+    if state == "run" {
+        v.row(key, ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center }) { mut v =>
+            v.rect("ring", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { radius: 5.0, border_w: 2.0, border: .Some(p.busy) }) })
+        }
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+        let pen = ui.canvas.StrokeStyle { width: 1.8, ink: if state == "ok" { p.good } else if state == "bad" { p.bad } else { p.faint }, caps: ui.CAP_ROUND }
+        let pts: [(f32, f32); 4] = match state {
+            "ok" => [(2.0f32, 6.5f32), (4.8, 9.3), (4.8, 9.3), (10.0, 3.0)]
+            "bad" => [(2.5, 2.5), (9.5, 9.5), (9.5, 2.5), (2.5, 9.5)]
+            "off" => [(3.0, 6.0), (9.0, 6.0), (9.0, 6.0), (9.0, 6.0)]
+            _ => [(5.9, 6.0), (6.1, 6.0), (6.1, 6.0), (6.1, 6.0)]
+        }
+        c.line(ui.canvas.Pt.new(pts[0].0, pts[0].1), ui.canvas.Pt.new(pts[1].0, pts[1].1), pen)
+        c.line(ui.canvas.Pt.new(pts[2].0, pts[2].1), ui.canvas.Pt.new(pts[3].0, pts[3].1), pen)
+    }
+}
+
+fn header(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        // A branch leaving the trunk and coming back.
+        v.canvas_static("logo", ui.Size { w: 22.0, h: 20.0 }) { mut c =>
+            let red = ui.canvas.StrokeStyle { width: 1.8, ink: p.bad, caps: ui.CAP_ROUND }
+            let gray = ui.canvas.StrokeStyle { width: 1.8, ink: p.dim, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(5.0, 1.5), ui.canvas.Pt.new(5.0, 18.5), gray)
+            c.line(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(15.0, 7.5), red)
+            c.line(ui.canvas.Pt.new(15.0, 7.5), ui.canvas.Pt.new(15.0, 12.5), red)
+            c.line(ui.canvas.Pt.new(15.0, 12.5), ui.canvas.Pt.new(5.0, 15.0), red)
+        }
+        v.text("name", "bloodline", t.strong)
+        if plan.nav_w == 0.0 { chip(p, "nav", "Repositories", s.nav, mut v, .Nav) }
+        if s.w >= 560.0 { v.text("scope", if s.scope.is_empty() { "all repositories" } else { s.scope.clone() }, t.dim) }
+        v.space()
+        if s.w >= 640.0 { v.text("age", if s.pending.len() > 0 { "updating…" } else if s.fresh_at > 0 { "updated ${ago(s.now, s.fresh_at)}${if s.now - s.fresh_at >= 60 { " ago" } else { "" }}" } else { "" }, t.faint) }
+        chip(p, "refresh", "Refresh", false, mut v, .Refresh)
+    }
+}
+
+/// The part of a list on screen.
+fn window_of(scroll: f32, count: u64, row_h: f32, h: f32) -> ui.ListAt {
+    let first = std.num.min(count, (scroll / row_h).to_u64())
+    ui.ListAt { first, end: std.num.min(count, first + (h / row_h).to_u64() + 2), anchor: first, top: first.to_f32() * row_h - scroll, sticky: .None, count }
+}
+
+/// How far down a list this is.
+fn thumb(p: Palette, scroll: f32, count: u64, row_h: f32, h: f32, mut v: ui.View<Msg>) {
+    let all = count.to_f32() * row_h
+    if all <= h { return }
+    let long = std.f32.max(24.0, h * h / all)
+    v.col("track", ui.Box { h: .Fill, align: .End }) { mut v =>
+        v.spacer("over", .Fixed(3.0), .Fixed((h - long) * scroll / (all - h)))
+        v.rect("thumb", ui.Box { w: .Fixed(3.0), h: .Fixed(long), style: v.style(ui.Style { bg: .Some(p.faint), radius: 1.5 }) })
+    }
+}
+
+fn row_style(p: Palette, on: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    if on { v.style(ui.Style { bg: .Some(p.raised) }) }
+    else { v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(ui.Color.over_srgb(p.bg, p.text, 0.045)), pressed_bg: .Some(p.raised) }) }
+}
+
+fn sidebar(s: App, w: f32, h: f32, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let count = s.navs.len() + 1
+    let at = window_of(s.scroll_nav, count, NAV_H, h)
+    v.stack("nav", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fixed(h) }, at) { mut v =>
+            for i in at.first..at.end {
+                if i == 0 {
+                    v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, s.scope.is_empty(), mut v) }) { mut v =>
+                        v.on_click(.Scope(""))
+                        v.text_box("name", "All repositories", .Fill, .Fixed(18.0), t.text)
+                        v.text_box("open", "PRs · issues", .Fixed(96.0), .Fixed(18.0), t.faint_right)
+                    }
+                    continue
+                }
+                let n = s.navs[i - 1]
+                match n.ix {
+                    .None => v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => v.text_box("owner", n.owner, .Fill, .Fixed(18.0), t.faint) }
+                    .Some(ix) => {
+                        let r = s.repos[ix]
+                        v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, s.scope == r.name, mut v) }) { mut v =>
+                            v.on_click(.Scope(r.name.clone()))
+                            mark(p, "state", r.state, mut v)
+                            let open = if r.prs + r.issues > 0 { "${r.prs} · ${r.issues}" } else { "" }
+                            let open_w = letters(open).to_f32() * 7.5 + 2.0
+                            v.text_box("name", clip(short(r.name), fits(w - PAD * 2.0 - 32.0 - open_w)), .Fill, .Fixed(18.0), if r.write { t.text } else { t.dim })
+                            v.text_box("open", open, .Fixed(open_w), .Fixed(18.0), t.dim_right)
+                        }
+                    }
+                }
+            }
+        }
+        thumb(p, s.scroll_nav, count, NAV_H, h, mut v)
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.ScrollNav(dy)), _ => .Pass } }
+}
+
+/// Open pull requests and issues in the current scope.
+fn totals(s: App) -> (u64, u64) {
+    let prs: u64 = 0
+    let issues: u64 = 0
+    for r in s.repos { if (s.scope.is_empty() && r.write) || r.name == s.scope { prs += r.prs; issues += r.issues } }
+    (prs, issues)
+}
+
+fn list(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let w = if plan.side_w > 0.0 { plan.list_w - 1.0 } else { plan.list_w }
+    let (prs, issues) = totals(s)
+    v.col("list", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.col("tools", ui.Box { h: .Fixed(TOOLS_H - 1.0), pad: ui.Insets { left: PAD - 9.0, top: 9.0, right: PAD, bottom: 0.0, specified: true }, gap: 7.0 }) { mut v =>
+            v.row("tabs", ui.Box { h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+                chip(p, "prs", "Pull requests $prs", s.tab == .Pulls, mut v, .Show(.Pulls))
+                chip(p, "issues", "Issues $issues", s.tab == .Issues, mut v, .Show(.Issues))
+                chip(p, "runs", "Workflows", s.tab == .Runs, mut v, .Show(.Runs))
+            }
+            v.row("find", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                if s.typing == .Title { input(p, "title", "Title of the new issue", s.title, true, .Title, mut v) }
+                else { input(p, "filter", if s.capped() { "/ to filter the newest 100" } else { "/ to filter" }, s.filter, s.typing == .Filter, .Filter, mut v) }
+                if s.tab == .Issues && !s.scope.is_empty() && s.typing != .Title { chip(p, "new", "New", false, mut v, .Type(.Title)) }
+                chip(p, "flip", if s.tab == .Runs { "Failed" } else { "Closed" }, s.flipped, mut v, .Flip)
+            }
+        }
+        rule(p, "r", mut v)
+        let h = plan.list_h
+        let at = window_of(s.scroll, s.rows.len(), ROW_H, h)
+        v.stack("view", ui.Box { h: .Fixed(h) }) { mut v =>
+            v.list("rows", ui.Box { h: .Fixed(h) }, at) { mut v =>
+                for i in at.first..at.end { entry(s, s.rows[i], i, w, t, mut v) }
+            }
+            if s.rows.len() == 0 {
+                let why = if s.loading() { "Asking GitHub…" } else if s.trouble() is .Some(e) { e }
+                    else if !s.filter.is_empty() { "Nothing here matches “${s.filter}”" }
+                    else if s.tab == .Runs { if s.flipped { "No failed runs" } else { "No workflow runs" } }
+                    else { "No ${if s.flipped { "closed" } else { "open" }} ${if s.tab == .Pulls { "pull requests" } else { "issues" }}" }
+                v.text_box("none", clip(why, fits(w - 40.0)), .Fill, .Fixed(80.0), v.style(ink(mono(SIZE, .Center), p.dim)))
+            }
+            thumb(p, s.scroll, s.rows.len(), ROW_H, h, mut v)
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } }
+    }
+}
+
+/// A text box. Until it has the keyboard it's a button that looks like one, so letters elsewhere
+/// stay shortcuts.
+fn input(p: Palette, key: str, hint: str, value: str, live: bool, what: Typing, mut v: ui.View<Msg>) {
+    let edge = ui.Style { font: mono(SIZE, .Left), color: .Some(p.text), bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) }
+    if live {
+        let st = v.style(ui.Style { border: .Some(p.dim), ..edge })
+        v.field(key, hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st }) { move x => match what { .Comment => Msg.Draft(move x), .Title => Msg.Title(move x), _ => Msg.Filter(move x) } }
+        return
+    }
+    let empty = value.is_empty()
+    let st = v.style(ui.Style { color: .Some(if empty { p.faint } else { p.text }), hover_border: .Some(p.dim), hover_bg: .Some(p.bg), text_trim: .Cap, ..edge })
+    v.button_box("open", if empty { hint.clone() } else { clip(value, 60) }, .Fill, .Fixed(28.0), st, .Type(what))
+}
+
+/// What a row says on its right edge: the one thing most worth knowing.
+fn flag(x: Item) -> str {
+    if x.kind == "run" { return if x.state == "ok" { "" } else { x.word.clone() } }
+    if x.word != "open" { return x.word.clone() }
+    if x.draft { if x.conflict { "draft, conflicts" } else { "draft" } } else if x.conflict { "conflicts" } else if x.review == "changes requested" || x.review == "approved" { x.review.clone() } else { "" }
+}
+
+/// A row's second line: where it is, whose, and how recent.
+pub fn facts(x: Item, scoped: bool, now: i64) -> str {
+    let s = if scoped { "" } else { "${short(x.repo)}" }
+    if x.kind == "run" {
+        if !scoped { s.push(" · ") }
+        s.push(x.base)
+        s.push(" · ${ago(now, x.began)} · ${lasted(if x.state == "run" { now - x.began } else { x.at - x.began })}")
+        if !x.branch.is_empty() { s.push(" · ${x.branch}") }
+        return s
+    }
+    s.push("#${x.num} · ${x.who} · ${ago(now, x.at)}")
+    if x.kind == "pr" { s.push(" · +${x.adds} −${x.dels}") }
+    if x.talk > 0 { s.push(" · ${x.talk} comment${if x.talk == 1 { "" } else { "s" }}") }
+    for l in x.labels { s.push(" · $l") }
+    s
+}
+
+fn entry(s: App, x: Item, i: u64, w: f32, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let on = if s.picked is .Some(k) { k.is(x) } else { false }
+    let tag = flag(x)
+    let inner = w - PAD * 2.0 - 24.0
+    let tag_w = if tag.is_empty() { 0.0 } else { tag.len().to_f32() * 7.5 + 14.0 }
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, on, mut v) }) { mut v =>
+        v.on_click(.Pick(i))
+        mark(p, "state", x.state, mut v)
+        v.col("text", ui.Box { w: .Fixed(inner), gap: 1.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(18.0) }) { mut v =>
+                v.text_box("title", clip(x.title, fits(inner - tag_w)), .Fixed(inner - tag_w), .Fixed(18.0), t.text)
+                if tag_w > 0.0 {
+                    let hot = x.conflict || x.state == "bad" && x.kind == "run" || x.review == "changes requested"
+                    v.text_box("tag", tag, .Fixed(tag_w), .Fixed(18.0), v.style(ink(mono(SIZE, .Right), if hot { p.bad } else { p.dim })))
+                }
+            }
+            v.text_box("facts", clip(facts(x, !s.scope.is_empty(), s.now), (inner / 6.6).to_u64()), .Fixed(inner), .Fixed(18.0), v.style(ink(mono(11.0, .Left), p.faint)))
+        }
+    }
+}
+
+fn act_name(act: Act) -> str {
+    match act {
+        .Merge { .. } => "Merge", .Approve => "Approve", .Ready => "Ready for review", .Close => "Close", .Reopen => "Reopen", .Comment { .. } => "Comment"
+        .Rerun { failed } => if failed { "Run failed again" } else { "Run all again" }
+        .Cancel => "Cancel run"
+    }
+}
+
+/// The question before an action, naming what will happen.
+pub fn question(x: Item, act: Act) -> str {
+    match act {
+        .Merge { method, .. } => "${if method == "squash" { "Squash and merge" } else if method == "rebase" { "Rebase and merge" } else { "Merge" }} into ${x.base}?"
+        .Approve => "Approve this pull request?"
+        .Close => "Close this ${if x.kind == "pr" { "pull request" } else { "issue" }}?"
+        .Cancel => "Stop this run?"
+        _ => "Go ahead?"
+    }
+}
+
+/// GitHub's word on merging, in a sentence.
+fn ready_text(x: Item, d: Detail) -> str {
+    if x.word != "open" { return "${x.word}" }
+    if x.draft { return "still a draft" }
+    match d.ready {
+        "clean" | "has_hooks" => "ready to merge"
+        "unstable" => "can merge, but some checks haven't passed"
+        "blocked" => "blocked by ${x.base}'s rules"
+        "behind" => "behind ${x.base}"
+        "dirty" => "conflicts with ${x.base}"
+        _ => "GitHub is still working out if it can merge"
+    }
+}
+
+fn side(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let .Some(x) = s.picked else { return }
+    let w = if plan.list_w > 0.0 { plan.side_w - 1.0 } else { plan.side_w }
+    let inner = w - PAD * 2.0
+    let chars = plan.side_chars()
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.col("top", ui.Box { h: .Fixed(TOP_H - 1.0), pad: ui.Insets { left: PAD, top: 12.0, right: PAD, bottom: 0.0, specified: true } }) { mut v =>
+            let title: Vec<Line> = []
+            wrap(mut title, x.title, chars, .Head)
+            for i in 0..2u64 {
+                // A short title gives its second row to the space above the buttons.
+                if i >= title.len() { continue }
+                let text = if i == 1 && title.len() > 2 { clip("${title[1].text} …", chars) } else { title[i].text.clone() }
+                v.text_box(if i == 0 { "t0" } else { "t1" }, text, .Fixed(inner), .Fixed(19.0), t.strong)
+            }
+            let where_ = if x.kind == "run" { "${x.repo} · ${x.base} · attempt ${x.talk} · ${x.review}" } else { "${x.repo} #${x.num} · ${x.who} · ${ago(s.now, x.at)}" }
+            v.text_box("where", clip(where_, chars), .Fixed(inner), .Fixed(20.0), t.dim)
+            let how = if x.kind == "run" { "${x.word} · ${lasted(if x.state == "run" { s.now - x.began } else { x.at - x.began })} · ${x.branch}" }
+                else if x.kind == "issue" { if x.labels.len() > 0 { "${x.word} · ${std.text.join(x.labels, ", ")}" } else { x.word.clone() } }
+                else { "${if s.detail is .Some(d) { "${ready_text(x, d)} · " } else { "" }}${x.branch} → ${x.base}" }
+            v.text_box("how", clip(how, chars), .Fixed(inner), .Fixed(20.0), t.dim)
+            v.spacer("gap", .Fill, .Fixed(if title.len() > 1 { 6.0 } else { 25.0 }))
+            v.row("acts", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                // The question replaces the buttons, so a second click in the same place can't answer it.
+                if s.asking is .Some(act) {
+                    let warn = if act is .Merge { .. } && s.detail is .Some(d) && d.ready == "unstable" { "Not all checks passed. " } else { "" }
+                    v.text("ask", "$warn${question(x, act)}", t.text)
+                    v.space()
+                    chip(p, "no", "Cancel", true, mut v, .Escape)
+                    let yes = act_name(act)
+                    let st = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, bg: .Some(p.bad), hover_bg: .Some(ui.Color.mix_srgb(p.bad, p.text, 0.15)), color: .Some(p.bg), pad: ui.Insets.zero() }
+                    v.button_box("yes", yes, .Fixed(yes.len().to_f32() * 7.2 + 24.0), .Fixed(26.0), v.style(st), .Send(act.clone()))
+                } else {
+                    let acts = s.offers()
+                    for i in 0..acts.len() { chip(p, "a$i", act_name(acts[i]), true, mut v, .Ask(acts[i].clone())) }
+                    chip(p, "web", "Open on GitHub", false, mut v, .Browse)
+                    v.space()
+                    chip(p, "shut", "×", false, mut v, .Escape)
+                }
+            }
+            if s.has_text() {
+                v.row("pages", ui.Box { h: .Fixed(30.0), align: .End, gap: 2.0 }) { mut v =>
+                    chip(p, "one", "Overview", !s.page, mut v, .Page(false))
+                    chip(p, "two", if x.kind == "pr" { "Diff" } else { "Failed log" }, s.page, mut v, .Page(true))
+                }
+            }
+        }
+        rule(p, "r", mut v)
+        v.spacer("air", .Fill, .Fixed(AIR))
+        let h = plan.lines_h
+        let at = window_of(s.scroll_side, s.lines.len(), LINE_H, h)
+        v.stack("text", ui.Box { h: .Fixed(h) }) { mut v =>
+            v.list("lines", ui.Box { h: .Fixed(h) }, at) { mut v => for i in at.first..at.end { line(p, s.lines[i], i, inner, t, mut v) } }
+            if s.lines.len() == 0 {
+                let kind = if s.page { "text" } else { "look" }
+                let why = if s.settle > 0 || s.pending.contains("$kind ${x.repo} ${x.num}") { "Asking GitHub…" } else { s.errors.get_cloned("$kind ${x.repo} ${x.num}") ?? "Nothing to show" }
+                v.text_box("none", clip(why, chars), .Fill, .Fixed(80.0), v.style(ink(mono(SIZE, .Center), p.dim)))
+            }
+            thumb(p, s.scroll_side, s.lines.len(), LINE_H, h, mut v)
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.ScrollSide(dy)), _ => .Pass } }
+        if s.can_comment() {
+            rule(p, "r9", mut v)
+            v.row("reply", ui.Box { h: .Fixed(REPLY_H - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+                input(p, "field", "c to comment", s.drafts.get_cloned(x.key()) ?? "", s.typing == .Comment, .Comment, mut v)
+                if s.typing == .Comment { chip(p, "post", "Comment", true, mut v, .Enter) }
+            }
+        }
+    }
+}
+
+fn line(p: Palette, l: Line, i: u64, w: f32, t: Type, mut v: ui.View<Msg>) {
+    let st = match l.ink { .Text | .Mark => t.text, .Head => t.strong, .Dim => t.dim, .Code => t.code, .Quote => t.dim, .Add => t.add, .Del => t.del, .Hunk => t.hunk }
+    // Added and removed lines are tinted too, so a gray theme still tells them apart.
+    let wash = if l.ink == .Add { ui.Style { bg: .Some(ui.Color.over_srgb(p.bg, p.good, 0.10)) } } else if l.ink == .Del { ui.Style { bg: .Some(ui.Color.over_srgb(p.bg, p.bad, 0.10)) } } else { ui.Style {} }
+    v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0), style: v.style(wash) }) { mut v =>
+        if l.text.is_empty() { return }
+        let room = w
+        if l.ink == .Mark {
+            // A step sits under its job.
+            if l.text.starts_with("  ") { v.spacer("in", .Fixed(10.0), .Fixed(1.0)); room -= 20.0 }
+            mark(p, "m", l.state, mut v)
+            room -= 22.0
+        }
+        if l.note.is_empty() { v.text_box("t", clip(l.text.trim_end(), fits(room) + 1), .Fixed(room), .Fixed(LINE_H), st); return }
+        let note_w = letters(l.note).to_f32() * 7.5 + 2.0
+        v.text_box("t", clip(l.text.trim_start(), fits(room - note_w - 10.0)), .Fixed(room - note_w - 10.0), .Fixed(LINE_H), st)
+        v.text_box("n", l.note, .Fixed(note_w), .Fixed(LINE_H), t.faint_right)
+    }
+}
+
+fn footer(s: App, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    rule(p, "r4", mut v)
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if !s.note.is_empty() { v.text_box("note", clip(s.note, fits(s.w - 40.0)), .Fill, .Fixed(18.0), if s.note_bad { t.del } else { t.text }); return }
+        let hints = [("↑↓", "select"), ("[ ]", "repository"), ("1 2 3", "list"), ("/", "filter"), ("s", "closed"), ("c", "comment"), ("m", "merge"), ("a", "approve"), ("x", "close"), ("d", "diff or log"), ("f", "run again"), ("o", "open on GitHub"), ("q", "quit")]
+        let used: f32 = PAD * 2.0
+        for i in 0..hints.len() {
+            used += (letters(hints[i].0) + hints[i].1.len()).to_f32() * 6.6 + 24.0
+            if used > s.w { break }
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("k", hints[i].0, t.small)
+                v.text("l", hints[i].1, v.style(ink(mono(11.0, .Left), p.faint)))
+            }
+        }
+    }
+}

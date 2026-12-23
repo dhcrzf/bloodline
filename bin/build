@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Builds build/bloodline, fetching the pinned dependencies first when they're missing.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PATH="$HOME/.blood/bin:$PATH"
+[ -d vendor/pkg/ui ] || bin/setup
+mkdir -p build
+blood build bloodline.main -o build/bloodline

@@ -1,0 +1,144 @@
+namespace bloodline
+
+fn repo(name: str, write: bool) -> Repo { Repo { name: name.clone(), private: false, archived: false, write, method: "squash", pushed: 0, prs: 2, issues: 1, state: "ok" } }
+
+fn pr(num: u64, title: str) -> Item { Item { num, title: title.clone(), ..pull() } }
+
+fn detail(sha: str, mine: bool) -> Detail { Detail { body: "Hello", sha: sha.clone(), ready: "clean", mine, parts: [], files: [], talk: [] } }
+
+/// An app whose repositories and first list have arrived, and its window.
+fn opened(items: Vec<Item>) -> App {
+    let s = App { pal: Palette.from_theme(""), w: 1440.0, h: 900.0 }
+    s.tick(1000000)
+    s.outbox.clear()
+    s.take(Answer { key: "repos", done: .Repos { repos: [repo("me/app", true), repo("big/project", false), repo("org/site", true)] } })
+    s.outbox.clear()
+    let key = s.keys()[0].clone()
+    s.take(Answer { key: key.clone(), done: .List { key, items: items.clone() } })
+    s
+}
+
+fn send(mut w: ui.Scene<Msg>, mut s: App, ev: ui.Input) {
+    w.input_with(mut s, ev, { s, mut v => draw(s, mut v) }, { mut s, move msg, move cmds =>
+        let c = move cmds
+        s.on(move msg, mut c)
+        c
+    })
+    show_frame(mut w, s)
+}
+
+fn show_frame(mut w: ui.Scene<Msg>, s: App) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+}
+
+fn press(mut w: ui.Scene<Msg>, mut s: App, key: ui.KeyIn) { send(mut w, mut s, .Key { key }) }
+
+/// The requests waiting to go out, as `gh` arguments.
+fn sent(mut s: App) -> Vec<str> { [std.text.join(job_args(j), " ") for j in std.mem.replace(mut s.outbox, [])] }
+
+test "all repositories means the owners this account can write for" {
+    let s = opened([])
+    assert s.query() == "is:pr is:open archived:false sort:updated-desc user:me user:org"
+    s.scope = "big/project"
+    assert s.query().ends_with(" repo:big/project")
+    assert [n.owner.clone() for n in s.navs if n.ix is .None] == ["me", "big", "org"]
+}
+
+test "merging asks first and names the commit that was on screen" {
+    let s = opened([pr(7, "Fix it"), pr(8, "Other")])
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    press(mut w, mut s, .Down)
+    // Nothing to merge until its details are here.
+    press(mut w, mut s, .Char { ch: 'm' })
+    assert s.asking is .None
+    s.poll(); s.poll(); s.poll()
+    assert s.outbox.len() == 1 && s.outbox[0].key() == "look me/app 7"
+    s.outbox.clear()
+    s.take(Answer { key: "look me/app 7", done: .Look { item: pr(7, "Fix it"), detail: detail("abc", true) } })
+    show_frame(mut w, s)
+    press(mut w, mut s, .Enter)
+    assert s.outbox.len() == 0
+    press(mut w, mut s, .Char { ch: 'm' })
+    assert s.asking is .Some(_) && s.outbox.len() == 0
+    press(mut w, mut s, .Escape)
+    assert s.asking is .None && s.picked is .Some(_)
+    press(mut w, mut s, .Char { ch: 'm' })
+    press(mut w, mut s, .Enter)
+    assert sent(mut s) == ["pr merge 7 --repo=me/app --squash --match-head-commit=abc"]
+    s.take(Answer { key: "do me/app 7", done: .Did { item: pr(7, "Fix it"), act: .Merge { method: "squash", sha: "abc" } } })
+    assert s.note == "Merged app #7" && s.rows.len() == 1 && s.rows[0].num == 8
+}
+
+test "only what this account may do is offered" {
+    let s = opened([pr(7, "Fix it")])
+    s.picked = .Some(pr(7, "Fix it"))
+    s.detail = .Some(detail("abc", true))
+    assert s.offers() == [Act.Merge { method: "squash", sha: "abc" }, .Close]
+    s.detail = .Some(Detail { ready: "dirty", ..detail("abc", false) })
+    assert s.offers() == [Act.Approve, .Close]
+    s.picked = .Some(Item { repo: "big/project", ..pr(7, "Fix it") })
+    assert s.offers() == [Act.Approve]
+}
+
+test "a comment is typed, survives a failure and stays with its item" {
+    let s = opened([pr(7, "Fix it"), pr(8, "Other")])
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    press(mut w, mut s, .Down)
+    press(mut w, mut s, .Char { ch: 'c' })
+    show_frame(mut w, s)
+    assert w.focused() == typing_id(.Comment)
+    // Letters that are shortcuts elsewhere are text here.
+    send(mut w, mut s, .Commit { text: "max quality" })
+    s.outbox.clear()
+    press(mut w, mut s, .Enter)
+    assert sent(mut s) == ["pr comment 7 --repo=me/app --body=max quality"]
+    s.take(Answer { key: "do me/app 7", done: .Failed { why: "no network" } })
+    assert s.note_bad && s.drafts.get_cloned("pr me/app 7") == .Some("max quality")
+    show_frame(mut w, s)
+    press(mut w, mut s, .Down)
+    assert (s.picked is .Some(x) && x.num == 8) && s.drafts.get_cloned("pr me/app 8") is .None
+}
+
+test "the filter, the lists and late answers" {
+    let s = opened([pr(7, "Fix it"), pr(8, "Other")])
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    press(mut w, mut s, .Char { ch: '/' })
+    show_frame(mut w, s)
+    send(mut w, mut s, .Commit { text: "#8" })
+    assert s.rows.len() == 1 && s.rows[0].num == 8
+    press(mut w, mut s, .Escape)
+    assert s.rows.len() == 2
+    s.outbox.clear()
+    press(mut w, mut s, .Char { ch: '3' })
+    assert s.tab == .Runs && [j.key() for j in s.outbox] == ["runs me/app", "runs org/site"]
+    // Asking again while it's on its way sends nothing.
+    s.outbox.clear()
+    press(mut w, mut s, .Char { ch: 'r' })
+    assert [j.key() for j in s.outbox] == ["repos"]
+    // Details of something no longer selected are dropped.
+    s.take(Answer { key: "look me/app 7", done: .Look { item: pr(7, "Fix it"), detail: detail("abc", true) } })
+    assert s.detail is .None
+}
+
+test "every size draws" {
+    let s = opened([pr(7, "Fix it"), pr(8, "Other")])
+    s.picked = .Some(pr(7, "Fix it"))
+    s.detail = .Some(Detail { parts: [Part { state: "bad", text: "Check", note: "failure" }], files: [Part { state: "", text: "a.ts", note: "+1 −2" }], talk: [Remark { who: "ana", at: 5, did: "approved", body: "" }], ..detail("abc", true) })
+    for size in [(480.0f32, 420.0f32), (900.0, 700.0), (1440.0, 900.0), (3000.0, 1600.0)] {
+        s.w = size.0
+        s.h = size.1
+        s.relay()
+        let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+        show_frame(mut w, s)
+        assert s.lines.len() > 5 && w.node_count() > 20
+        w.close()
+    }
+}

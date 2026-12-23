@@ -1,0 +1,534 @@
+/// What the window shows and how each message changes it. Nothing here talks to GitHub: requests
+/// go in `outbox`, and `main` hands them to the workers.
+namespace bloodline
+
+/// The text box that has the keyboard, so letters are text and not shortcuts.
+@derive(Copy, Eq, Show)
+pub enum Typing { None, Filter, Comment, Title }
+
+pub enum Msg {
+    Tick
+    Poll
+    Resized(ui.WindowInfo)
+    Scope(str)
+    NextScope(i64)
+    Show(Tab)
+    Flip
+    Nav
+    Type(Typing)
+    Filter(str)
+    Draft(str)
+    Title(str)
+    Enter
+    Escape
+    Pick(u64)
+    Move(i64)
+    Scroll(f32)
+    ScrollNav(f32)
+    ScrollSide(f32)
+    Page(bool)
+    Ask(Act)
+    Send(Act)
+    Default(Quick)
+    Refresh
+    Browse
+    Quit
+}
+
+/// A one-letter action, which depends on what's selected.
+@derive(Copy, Eq, Show)
+pub enum Quick { Merge, Approve, Close, Rerun }
+
+/// A sidebar row: an owner's heading, or one of their repositories.
+@derive(Eq)
+pub struct NavRow { pub owner: str, pub ix: Option<u64> = .None }
+
+pub struct App {
+    pub pal: Palette
+    pub theme: str = ""
+    pub w: f32
+    pub h: f32
+    /// Unix seconds.
+    pub now: i64 = 0
+    pub repos: Vec<Repo> = []
+    pub navs: Vec<NavRow> = []
+    /// The repository shown, empty for all of them.
+    pub scope: str = ""
+    pub tab: Tab = .Pulls
+    /// Closed ones instead of open ones; for runs, only the failed.
+    pub flipped: bool = false
+    pub filter: str = ""
+    pub title: str = ""
+    pub typing: Typing = .None
+    /// The sidebar covers the window, where there's no room for it beside the list.
+    pub nav: bool = false
+    /// Every list fetched so far, so going back to one shows it at once.
+    pub lists: Map<str, Vec<Item>> = Map.new()
+    pub errors: Map<str, str> = Map.new()
+    pub rows: Vec<Item> = []
+    pub picked: Option<Item> = .None
+    pub detail: Option<Detail> = .None
+    pub text: Option<str> = .None
+    /// The second page of the side panel: a diff or a log.
+    pub page: bool = false
+    pub lines: Vec<Line> = []
+    /// Unsent comments, by item.
+    pub drafts: Map<str, str> = Map.new()
+    pub asking: Option<Act> = .None
+    pub note: str = ""
+    pub note_bad: bool = false
+    pub scroll: f32 = 0.0
+    pub scroll_nav: f32 = 0.0
+    pub scroll_side: f32 = 0.0
+    pub pending: Vec<str> = []
+    pub outbox: Vec<Job> = []
+    /// Polls left before the selection's details are asked for, so holding an arrow key doesn't
+    /// ask for every row it passes.
+    pub settle: u64 = 0
+    pub fresh_at: i64 = 0
+    /// Select this number when it turns up in a list. Zero for none.
+    pub goal: u64 = 0
+    /// Look again at the next tick: GitHub's search lags a few seconds behind a change.
+    pub again: bool = false
+}
+
+/// How many repositories the combined workflow list covers, most recently pushed first.
+const RUN_REPOS: u64 = 12
+
+pub fn Item.key(x: Item) -> str { "${x.kind} ${x.repo} ${x.num}" }
+
+pub fn owner_of(repo: str) -> str { (try repo.split_once("/")).ok().map({ move p => p.before }) ?? "" }
+
+pub fn App.repo(s: App, name: str) -> Option<Repo> {
+    for r in s.repos { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+fn App.send(mut s: App, move j: Job) {
+    let key = j.key()
+    if s.pending.contains(key) { return }
+    s.pending.push(key)
+    s.outbox.push(move j)
+}
+
+/// The repositories whose runs the current view lists.
+fn App.run_repos(s: App) -> Vec<str> {
+    if !s.scope.is_empty() { return [s.scope.clone()] }
+    let out: Vec<str> = []
+    for r in s.repos { if r.write && out.len() < RUN_REPOS { out.push(r.name.clone()) } }
+    out
+}
+
+/// The names under which the current view's lists are kept.
+pub fn App.keys(s: App) -> Vec<str> {
+    if s.tab == .Runs { return ["runs $r" for r in s.run_repos()] }
+    ["${if s.tab == .Pulls { "pr" } else { "issue" }} ${if s.flipped { "closed" } else { "open" }} ${s.scope}"]
+}
+
+/// GitHub's search terms for the current view. All of them means every owner with a repository
+/// this account can write to, which leaves out large projects it merely belongs to.
+pub fn App.query(s: App) -> str {
+    let q = "is:${if s.tab == .Pulls { "pr" } else { "issue" }} is:${if s.flipped { "closed" } else { "open" }} archived:false sort:updated-desc"
+    if !s.scope.is_empty() { q.push(" repo:${s.scope}"); return q }
+    let owners: Vec<str> = []
+    for r in s.repos {
+        let o = owner_of(r.name)
+        if r.write && !owners.contains(o) { q.push(" user:$o"); owners.push(o) }
+    }
+    q
+}
+
+/// Asks for the current view, unless it's known already and `force` is false.
+pub fn App.load(mut s: App, force: bool) {
+    if s.repos.len() == 0 { s.send(.Repos); return }
+    let keys = s.keys()
+    if s.tab == .Runs {
+        let repos = s.run_repos()
+        for i in 0..repos.len() { if force || !s.lists.contains(keys[i]) { s.send(.Runs { key: keys[i].clone(), repo: repos[i].clone() }) } }
+    } else if force || !s.lists.contains(keys[0]) {
+        let query = s.query()
+        s.send(.List { key: keys[0].clone(), tab: s.tab, query })
+    }
+}
+
+/// Whether some of the current view is still on its way.
+pub fn App.loading(s: App) -> bool {
+    if s.repos.len() == 0 { return s.pending.contains("repos") }
+    for k in s.keys() { if s.pending.contains(k) { return true } }
+    false
+}
+
+/// Whether GitHub has more in the current view than the hundred it was asked for.
+pub fn App.capped(s: App) -> bool {
+    if s.tab == .Runs { return false }
+    if s.lists.get_view(s.keys()[0]) is .Some(items) { items.len() >= 100 } else { false }
+}
+
+/// Why the current view has nothing to show, when a request for it failed.
+pub fn App.trouble(s: App) -> Option<str> {
+    if s.repos.len() == 0 { return s.errors.get_cloned("repos") }
+    for k in s.keys() { if s.errors.get_cloned(k) is .Some(why) { return .Some(why) } }
+    .None
+}
+
+pub fn Item.matches(x: Item, needle: str) -> bool {
+    if needle.is_empty() || x.title.lower().contains(needle) || x.repo.lower().contains(needle) || x.who.lower().contains(needle) || x.branch.lower().contains(needle) || x.base.lower().contains(needle) || "${x.num}" == needle || "#${x.num}" == needle { return true }
+    for l in x.labels { if l.lower().contains(needle) { return true } }
+    false
+}
+
+/// Rebuilds the rows from the lists and the filter.
+pub fn App.arrange(mut s: App) {
+    let needle = s.filter.trim().lower()
+    let rows: Vec<Item> = []
+    for k in s.keys() {
+        let .Some(items) = s.lists.get_cloned(k) else { continue }
+        for x in items {
+            let wanted = if s.tab == .Runs { !s.flipped || x.state == "bad" } else { (x.word == "open") != s.flipped }
+            if wanted && x.matches(needle) { rows.push(x.clone()) }
+        }
+    }
+    if s.tab == .Runs { rows.sort_by { a, b => b.began.cmp(a.began) } }
+    s.rows = move rows
+    s.keep_in_range()
+}
+
+/// Owners by their latest push, each followed by their repositories.
+fn App.arrange_nav(mut s: App) {
+    let owners: Vec<str> = []
+    for r in s.repos { let o = owner_of(r.name); if !owners.contains(o) { owners.push(o) } }
+    s.navs.clear()
+    for o in owners {
+        s.navs.push(NavRow { owner: o.clone() })
+        for i in 0..s.repos.len() { if owner_of(s.repos[i].name) == o { s.navs.push(NavRow { owner: o.clone(), ix: .Some(i) }) } }
+    }
+}
+
+fn within(x: f32, rows: u64, row_h: f32, view: f32) -> f32 { std.f32.max(0.0, std.f32.min(x, rows.to_f32() * row_h - view)) }
+
+pub fn App.keep_in_range(mut s: App) {
+    let p = Plan.of(s)
+    s.scroll = within(s.scroll, s.rows.len(), ROW_H, p.list_h)
+    s.scroll_nav = within(s.scroll_nav, s.navs.len() + 1, NAV_H, p.body_h)
+    s.scroll_side = within(s.scroll_side, s.lines.len(), LINE_H, p.lines_h)
+}
+
+/// Lays the side panel's text out again for its width.
+pub fn App.relay(mut s: App) {
+    s.lines.clear()
+    let .Some(x) = s.picked else { return }
+    let width = Plan.of(s).side_chars()
+    let out: Vec<Line> = []
+    if s.page {
+        if s.text is .Some(t) { if x.kind == "pr" { diff(mut out, t, width) } else { log(mut out, t, width) } }
+    } else if s.detail is .Some(d) { overview(mut out, x, d, width, s.now) }
+    s.lines = move out
+    s.keep_in_range()
+}
+
+/// Scrolls a log to its first error, with a little of what led to it.
+fn App.find_error(mut s: App) {
+    if !s.page || !(s.picked is .Some(x) && x.kind == "run") { return }
+    if s.lines.find_index({ l => l.ink == .Del }) is .Some(i) { s.scroll_side = (i.to_f32() - 12.0) * LINE_H; s.keep_in_range() }
+}
+
+fn heading(mut out: Vec<Line>, text: str, note: str) {
+    if out.len() > 0 { out.push(Line { ink: .Text, text: "" }) }
+    out.push(Line { ink: .Head, text: text.clone(), note: note.clone() })
+}
+
+/// The first page: checks or jobs, the description, files and the conversation.
+pub fn overview(mut out: Vec<Line>, x: Item, d: Detail, width: u64, now: i64) {
+    let passed: u64 = 0
+    for p in d.parts { if p.state == "ok" || p.state == "off" { passed += 1 } }
+    if d.parts.len() > 0 {
+        heading(mut out, if x.kind == "run" { "Jobs" } else { "Checks" }, "")
+        // Many passing checks are one fact; the others are each worth a row.
+        let fold = x.kind == "pr" && passed > 5
+        for p in d.parts {
+            if fold && (p.state == "ok" || p.state == "off") { continue }
+            out.push(Line { ink: .Mark, text: p.text.clone(), state: p.state.clone(), note: p.note.clone() })
+        }
+        if fold { out.push(Line { ink: .Mark, text: "$passed passed or skipped", state: "ok" }) }
+    }
+    if x.kind == "run" { return }
+    heading(mut out, "${x.who} opened this", ago(now, x.began))
+    let before = out.len()
+    markdown(mut out, d.body, width)
+    if out.len() == before { out.push(Line { ink: .Dim, text: "No description." }) }
+    if d.files.len() > 0 {
+        heading(mut out, "Files", "${d.files.len()}${if d.files.len() == 100 { "+" } else { "" }}")
+        for f in d.files { out.push(Line { ink: .Text, text: f.text.clone(), note: f.note.clone() }) }
+    }
+    for r in d.talk {
+        heading(mut out, "${r.who} ${r.did}", ago(now, r.at))
+        markdown(mut out, r.body, width)
+    }
+}
+
+fn App.pick(mut s: App, move x: Item, wait: u64) {
+    let same = if s.picked is .Some(k) { k.is(x) } else { false }
+    s.picked = .Some(move x)
+    s.asking = .None
+    if same { return }
+    s.detail = .None
+    s.text = .None
+    s.page = false
+    s.scroll_side = 0.0
+    s.settle = wait
+    s.relay()
+}
+
+fn App.unpick(mut s: App) {
+    s.picked = .None
+    s.detail = .None
+    s.text = .None
+    s.page = false
+    s.asking = .None
+    s.settle = 0
+    s.lines.clear()
+}
+
+pub fn App.picked_row(s: App) -> Option<u64> {
+    let .Some(k) = s.picked else { return .None }
+    s.rows.find_index({ r => r.is(k) })
+}
+
+fn App.step(mut s: App, by: i64) {
+    if s.rows.len() == 0 { return }
+    let at = match s.picked_row() { .Some(i) => i.to_i64() + by, .None => 0 }
+    let last = s.rows.len().to_i64() - 1
+    let to = if at < 0 { 0u64 } else if at > last { last.to_u64() } else { at.to_u64() }
+    let x = s.rows[to].clone()
+    s.pick(move x, 3)
+    let y = to.to_f32() * ROW_H
+    let view = Plan.of(s).list_h
+    if y < s.scroll { s.scroll = y } else if y + ROW_H > s.scroll + view { s.scroll = y + ROW_H - view }
+    s.keep_in_range()
+}
+
+/// Asks for whatever the side panel is missing.
+fn App.load_side(mut s: App) {
+    let .Some(x) = s.picked else { return }
+    if s.detail is .None { s.send(.Look { item: x.clone() }) }
+    if s.page && s.text is .None { s.send(.Text { item: x.clone() }) }
+}
+
+/// Everything on screen, again.
+fn App.refresh(mut s: App) {
+    s.fresh_at = s.now
+    if s.repos.len() > 0 { s.send(.Repos) }
+    s.load(true)
+    if s.picked is .Some(x) { s.send(.Look { item: x.clone() }) }
+}
+
+fn App.say(mut s: App, note: str, bad: bool) { s.note = note.clone(); s.note_bad = bad }
+
+/// What the selected item allows this account to do.
+pub fn App.offers(s: App) -> Vec<Act> {
+    let .Some(x) = s.picked else { return [] }
+    let .Some(d) = s.detail else { return [] }
+    let .Some(r) = s.repo(x.repo) else { return [] }
+    let out: Vec<Act> = []
+    if x.kind == "run" {
+        if !r.write { return [] }
+        if x.state == "run" { out.push(.Cancel) } else {
+            if x.state == "bad" { out.push(.Rerun { failed: true }) }
+            out.push(.Rerun { failed: false })
+        }
+        return out
+    }
+    if x.word == "open" && x.kind == "pr" {
+        if x.draft && (r.write || d.mine) { out.push(.Ready) }
+        if r.write && !x.draft && d.ready != "dirty" && d.ready != "blocked" { out.push(.Merge { method: r.method.clone(), sha: d.sha.clone() }) }
+        if !d.mine { out.push(.Approve) }
+    }
+    if r.write || d.mine {
+        if x.word == "open" { out.push(.Close) } else if x.word == "closed" { out.push(.Reopen) }
+    }
+    out
+}
+
+/// Asks first about anything others see or that can't be undone, and does the rest.
+fn App.choose(mut s: App, move act: Act) {
+    match act {
+        .Merge { .. } | .Approve | .Close | .Cancel => { s.asking = .Some(move act); s.note = "" }
+        _ => s.act(move act)
+    }
+}
+
+fn App.act(mut s: App, move act: Act) {
+    s.asking = .None
+    let .Some(x) = s.picked else { return }
+    s.say("Working on it…", false)
+    let item = x.clone()
+    s.send(.Do { item, act })
+}
+
+pub fn App.take(mut s: App, move a: Answer) {
+    s.pending.retain { k => k != a.key }
+    let key = a.key.clone()
+    match move a.done {
+        .Quiet => {}
+        .Repos { repos } => {
+            let first = s.repos.len() == 0
+            s.repos = [r.clone() for r in repos if !r.archived]
+            s.errors.clear()
+            s.arrange_nav()
+            if first { s.load(true) }
+            s.keep_in_range()
+        }
+        .List { key, items } => {
+            let _ = s.errors.remove(key)
+            // The panel shows the row's newest facts, and new details if it changed.
+            if s.picked is .Some(k) {
+                let newer: Option<Item> = .None
+                for x in items { if x.is(k) && x != k { newer = .Some(x.clone()) } }
+                if newer is .Some(x) { s.picked = .Some(x.clone()); s.send(.Look { item: x.clone() }) }
+            }
+            s.lists.insert(key, move items)
+            s.arrange()
+            if s.goal > 0 && s.rows.find_index({ r => r.num == s.goal }) is .Some(i) { s.goal = 0; let x = s.rows[i].clone(); s.pick(move x, 1) }
+        }
+        .Look { item, detail } => {
+            if s.picked is .Some(k) && k.is(item) {
+                s.detail = .Some(move detail)
+                if !s.page { s.relay() }
+            }
+        }
+        .Text { item, text } => {
+            if s.picked is .Some(k) && k.is(item) {
+                s.text = .Some(move text)
+                if s.page { s.relay(); s.find_error() }
+            }
+        }
+        .Did { item, act } => {
+            s.say(act_said(item, act), false)
+            if act is .Comment { .. } { let _ = s.drafts.remove(item.key()) }
+            for k in s.lists.keys() {
+                let .Some(items) = s.lists.get_cloned(k) else { continue }
+                for x in mut items { if x.is(item) { x = act_on(x, act) } }
+                s.lists.insert(k.clone(), move items)
+            }
+            if s.picked is .Some(k) && k.is(item) {
+                s.picked = .Some(act_on(k, act))
+                s.send(.Look { item: item.clone() })
+            }
+            s.again = true
+            s.arrange()
+        }
+        .Made { said } => { s.say(said, false); s.title = ""; s.again = true }
+        .Failed { why } => {
+            s.errors.insert(key.clone(), why.clone())
+            s.say(why, true)
+        }
+    }
+}
+
+/// Every few seconds: ages move on, and the view is fetched again when it's due, sooner while
+/// something in it is running.
+pub fn App.tick(mut s: App, now: i64) {
+    s.now = now
+    if s.fresh_at == 0 { s.fresh_at = now; s.load(false); return }
+    let busy = false
+    if s.tab == .Runs { for x in s.rows { if x.state == "run" { busy = true } } }
+    let due: i64 = if busy { 15 } else { 90 }
+    if s.again || now - s.fresh_at >= due { s.again = false; s.refresh() }
+}
+
+pub fn App.poll(mut s: App) {
+    if s.settle > 0 { s.settle -= 1; if s.settle == 0 { s.load_side() } }
+}
+
+fn App.go(mut s: App, scope: str) {
+    s.scope = scope.clone()
+    s.nav = false
+    s.scroll = 0.0
+    s.typing = .None
+    s.title = ""
+    s.unpick()
+    s.load(false)
+    s.arrange()
+}
+
+pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick | .Poll => {}
+        .Resized(info) => { s.w = info.w; s.h = info.h; s.relay(); s.keep_in_range() }
+        .Scope(name) => s.go(name)
+        .NextScope(by) => {
+            // In the sidebar's order, with all of them first.
+            let names: Vec<str> = [""]
+            for n in s.navs { if n.ix is .Some(i) { names.push(s.repos[i].name.clone()) } }
+            let at = (names.find_index({ n => n == s.scope }) ?? 0).to_i64() + by
+            if at >= 0 && at < names.len().to_i64() { let to = names[at.to_u64()].clone(); s.go(to) }
+        }
+        .Show(t) => {
+            if t == s.tab { return }
+            s.tab = t
+            s.flipped = false
+            s.scroll = 0.0
+            s.unpick()
+            s.load(false)
+            s.arrange()
+        }
+        .Flip => { s.flipped = !s.flipped; s.scroll = 0.0; s.load(false); s.arrange() }
+        .Nav => s.nav = !s.nav
+        .Type(t) => {
+            if t == .Comment && !s.can_comment() { return }
+            if t == .Title && (s.scope.is_empty() || s.tab != .Issues) { s.say("Pick a repository first, then add an issue to it", false); return }
+            s.typing = t
+            if t != .None { cmds.focus(typing_id(t)) }
+        }
+        .Filter(t) => { s.filter = move t; s.scroll = 0.0; s.arrange() }
+        .Draft(t) => if s.picked is .Some(x) { s.drafts.insert(x.key(), move t) }
+        .Title(t) => s.title = move t
+        .Enter => {
+            match s.typing {
+                .Comment => {
+                    let .Some(x) = s.picked else { return }
+                    let text = (s.drafts.get_cloned(x.key()) ?? "").trim()
+                    if !text.is_empty() { s.act(.Comment { text }) }
+                }
+                .Title => { let title = s.title.trim(); let repo = s.scope.clone(); if !title.is_empty() { s.say("Working on it…", false); s.send(.Create { repo, title }) } }
+                _ => {}
+            }
+            s.typing = .None
+        }
+        // One step back at a time.
+        .Escape => {
+            if s.asking is .Some(_) { s.asking = .None }
+            else if s.typing == .Filter { s.typing = .None; s.filter = ""; s.arrange() }
+            else if s.typing != .None { s.typing = .None }
+            else if s.nav { s.nav = false }
+            else if s.picked is .Some(_) { s.unpick(); s.keep_in_range() }
+            else if !s.filter.is_empty() { s.filter = ""; s.arrange() }
+        }
+        .Pick(i) => if i < s.rows.len() { s.typing = .None; s.note = ""; let x = s.rows[i].clone(); s.pick(move x, 1) }
+        .Move(by) => s.step(by)
+        .Scroll(dy) => { s.scroll += dy; s.keep_in_range() }
+        .ScrollNav(dy) => { s.scroll_nav += dy; s.keep_in_range() }
+        .ScrollSide(dy) => { s.scroll_side += dy; s.keep_in_range() }
+        .Page(on) => if s.has_text() || !on { s.page = on; s.scroll_side = 0.0; s.load_side(); s.relay(); s.find_error() }
+        .Ask(act) => s.choose(move act)
+        .Send(act) => s.act(move act)
+        .Default(q) => {
+            for act in s.offers() {
+                let hit = match act { .Merge { .. } => q == .Merge, .Approve => q == .Approve, .Close | .Reopen => q == .Close, .Rerun { .. } => q == .Rerun, _ => false }
+                if hit { s.choose(act.clone()); return }
+            }
+        }
+        .Refresh => { s.note = ""; s.refresh() }
+        .Browse => {
+            let url = if s.picked is .Some(x) { x.url.clone() } else if s.scope.is_empty() { "https://github.com" } else { "https://github.com/${s.scope}" }
+            // Only ever a page on GitHub, whatever the answer said.
+            if url.starts_with("https://github.com") { s.send(.Browse { url }) }
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+/// Whether the selection has a second page: a diff, or the log of what failed.
+pub fn App.has_text(s: App) -> bool { if s.picked is .Some(x) { x.kind == "pr" || (x.kind == "run" && x.state == "bad") } else { false } }
+
+pub fn App.can_comment(s: App) -> bool { if s.picked is .Some(x) { x.kind != "run" } else { false } }

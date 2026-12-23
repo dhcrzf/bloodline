@@ -1,0 +1,128 @@
+/// `bloodline`: your GitHub pull requests, issues and workflow runs in a window.
+///
+/// A few worker threads run `gh`, so the window never waits for the network and a slow list
+/// doesn't hold up a merge.
+namespace bloodline
+
+const USAGE: str = "usage: bloodline [--repo OWNER/NAME] [--tab prs|issues|runs] [--open NUMBER] [--size WxH] [--gh PROGRAM]\n\n  --repo NAME   start with this repository\n  --tab TAB     start with this list\n  --open NUMBER select this pull request, issue or run once it's listed\n  --size WxH    open at this size (1440x900)\n  --gh PROGRAM  run this in place of gh\n"
+
+struct Args { w: f32 = 1440.0, h: f32 = 900.0, gh: str = "gh", repo: str = "", tab: Tab = .Pulls, open: u64 = 0 }
+
+/// `None` when the command line makes no sense. The window host reads its own flags
+/// (`--headless-render FILE --frames N`), so those pass.
+fn parse_args(words: Vec<str>) -> Option<Args> {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let value = words.get_cloned(i + 1) ?? return .None
+        match words[i] {
+            "--size" => {
+                let wh = value.split("x")
+                if wh.len() != 2 { return .None }
+                a.w = (std.num.parse_u64(wh[0]) ?? return .None).to_f32()
+                a.h = (std.num.parse_u64(wh[1]) ?? return .None).to_f32()
+            }
+            "--repo" => a.repo = value.clone()
+            "--tab" => a.tab = match value { "prs" => .Pulls, "issues" => .Issues, "runs" => .Runs, _ => return .None }
+            "--open" => a.open = std.num.parse_u64(value) ?? return .None
+            "--gh" => a.gh = value.clone()
+            "--headless-render" | "--frames" => {}
+            _ => return .None
+        }
+        i += 2
+    }
+    .Some(a)
+}
+
+/// Carries out requests until the window closes `ask`.
+fn worker(ask: std.sync.Channel<Job>, out: std.sync.Channel<Answer>, gh: str) needs { std.sys.Process } {
+    loop {
+        let job: Option<Job> = try { .Some(ask.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+        let .Some(j) = move job else { return }
+        let done = run_job(gh, j)
+        let _ = out.send(Answer { key: j.key(), done })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let .Some(args) = parse_args(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let gh = args.gh.clone()
+        let ask: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        let out: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        let code: u8 = 0
+        scope {
+            let a = fork { worker(ask, out, gh) }
+            let b = fork { worker(ask, out, gh) }
+            let c = fork { worker(ask, out, gh) }
+            let d = fork { worker(ask, out, gh) }
+            let e = fork { worker(ask, out, gh) }
+            code = window(args, home, ask, out)
+            std.sync.Channel.close(ask)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+            std.tasks.Task.join_ok(move d)
+            std.tasks.Task.join_ok(move e)
+        }
+        std.sync.Channel.release(move ask)
+        std.sync.Channel.release(move out)
+        code
+    }
+}
+
+/// The desktop theme's colors, empty without one.
+fn read_theme(home: str) -> str needs { std.sys.Fs } {
+    for dir in [".local/state/omarchy", ".config/omarchy"] {
+        let b = std.bytes.Bytes.new()
+        let read = try { std.sys.Fs.read_into("$home/$dir/current/theme/colors.toml", mut b)?; true } catch { std.sys.IoError { .. } => false }
+        if read { return std.text.from_utf8_lossy(b.view_of()) }
+    }
+    ""
+}
+
+fn window(args: Args, home: str, ask: std.sync.Channel<Job>, out: std.sync.Channel<Answer>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let s = App { pal: Palette.from_theme(""), w: args.w, h: args.h, scope: args.repo.clone(), tab: args.tab, goal: args.open }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(FACE_STRONG, "JetBrainsMono Nerd Font", 3)
+    r.set_fonts(move fonts)
+    s.theme = read_theme(home)
+    s.pal = Palette.from_theme(s.theme)
+    s.tick(std.time.wall_ns() / 1000000000)
+    for j in std.mem.replace(mut s.outbox, []) { let _ = ask.send(j.clone()) }
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(args.w, args.h), min: .Some(ui.app.Size.new(480.0, 420.0)) }
+        capacity: 2048
+    }
+    let opened = false
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "bloodline", spec)
+            sh.on_change { info => Msg.Resized(info) }
+            sh.every("tick", std.time.millis(5000), .Tick)
+            if s.pending.len() > 0 || s.settle > 0 { sh.every("poll", std.time.millis(100), .Poll) }
+        },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            if msg is .Tick {
+                let theme = read_theme(home)
+                if theme != s.theme { s.theme = move theme; s.pal = Palette.from_theme(s.theme) }
+                s.tick(std.time.wall_ns() / 1000000000)
+            } else if msg is .Poll {
+                while out.try_recv() is .Ok(a) { s.take(move a) }
+                s.poll()
+            } else {
+                s.on(move msg, mut cmds)
+            }
+            for j in std.mem.replace(mut s.outbox, []) { let _ = ask.send(j.clone()) }
+        },
+    ) {
+        if !opened && !r.is_open(ui.app.MAIN) { return 2 }
+        opened = true
+    }
+    0
+}

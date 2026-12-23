@@ -1,0 +1,62 @@
+namespace bloodline
+
+fn shown(lines: Vec<Line>) -> Vec<str> { [l.text.clone() for l in lines] }
+
+test "wrapping breaks at spaces, and inside a word only when it must" {
+    let out: Vec<Line> = []
+    wrap(mut out, "the quick brown fox", 10, .Text)
+    wrap(mut out, "abcdefghijklm", 5, .Text)
+    wrap(mut out, "ééé ééé", 4, .Text)
+    wrap(mut out, "", 5, .Text)
+    wrap(mut out, "+ a  bcd", 5, .Add)
+    assert shown(out) == ["the quick", "brown fox", "abcde", "fghij", "klm", "ééé", "ééé", "", "+ a  ", "bcd"]
+}
+
+test "markdown keeps the words and drops the markup" {
+    let out: Vec<Line> = []
+    markdown(mut out, "## What\n\n\n<!-- hidden\nstill hidden -->\n- see [the docs](https://x.y/z) **now**\n- [x] done\n> quoted\n<p>a &lt; b</p>\n```js\nif (a < b) {}\n```\n\n", 60)
+    assert shown(out) == ["What", "", "• see the docs now", "☑ done", "quoted", "a < b", "if (a < b) {}"]
+    assert out[0].ink == .Head && out[4].ink == .Quote && out[6].ink == .Code
+}
+
+test "diffs name their files and mark both sides" {
+    let out: Vec<Line> = []
+    diff(mut out, "diff --git a/x.ts b/x.ts\nindex 1..2 100644\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-old\n+new\n same\n", 80)
+    assert shown(out) == ["x.ts", "@@ -1 +1 @@", "-old", "+new", " same"]
+    assert [l.ink for l in out] == [Ink.Head, .Hunk, .Del, .Add, .Code]
+}
+
+test "logs lose their times and colors" {
+    let out: Vec<Line> = []
+    log(mut out, "Check\tTest\t2026-12-23T14:26:14.44Z ##[group]Run bun test\nCheck\tTest\t2026-12-23T14:26:14.45Z \u{1b}[31mfail\u{1b}[0m: a  b\nCheck\tTest\t2026-12-23T14:26:14.46Z ##[error]Exit code 1\n", 80)
+    assert shown(out) == ["Check", "Run bun test", "fail: a  b", "Exit code 1"]
+    assert out[3].ink == .Del
+}
+
+test "ages and lengths read short" {
+    assert ago(1000000, 999990) == "now" && ago(1000000, 1000500) == "now"
+    assert ago(1000000, 999000) == "16m" && ago(1000000, 900000) == "1d"
+    assert lasted(42) == "42s" && lasted(432) == "7m 12s" && lasted(3900) == "1h 5m" && lasted(-3) == "0s"
+}
+
+fn pull() -> Item {
+    Item { kind: "pr", repo: "me/app", num: 7, title: "Fix it", who: "ana", at: 0, began: 0, state: "ok", word: "open", base: "main", branch: "fix", draft: false, adds: 1, dels: 2, review: "", conflict: false, talk: 0, labels: [], url: "https://github.com/me/app/pull/7" }
+}
+
+test "actions run the right command on the right repository" {
+    let x = pull()
+    assert act_args(x, .Merge { method: "squash", sha: "abc" }) == ["pr", "merge", "7", "--repo=me/app", "--squash", "--match-head-commit=abc"]
+    assert act_args(x, .Close) == ["pr", "close", "7", "--repo=me/app"]
+    // A comment that looks like a flag stays a comment.
+    assert act_args(x, .Comment { text: "--delete" }) == ["pr", "comment", "7", "--repo=me/app", "--body=--delete"]
+    let i = Item { kind: "issue", ..pull() }
+    assert act_args(i, .Reopen) == ["issue", "reopen", "7", "--repo=me/app"]
+    let r = Item { kind: "run", num: 99, ..pull() }
+    assert act_args(r, .Rerun { failed: true }) == ["run", "rerun", "99", "--repo=me/app", "--failed"]
+    assert act_args(r, .Cancel) == ["run", "cancel", "99", "--repo=me/app"]
+}
+
+test "gh's complaint is the first thing it said" {
+    assert complaint("\ngh: Not Found (HTTP 404)\nmore\n") == "Not Found (HTTP 404)"
+    assert complaint("") == "gh stopped without saying why"
+}

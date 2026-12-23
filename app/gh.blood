@@ -1,0 +1,282 @@
+/// GitHub, by way of the `gh` program, which holds the sign-in. Each request is one `gh` run whose
+/// `--jq` filter flattens the answer to a JSON object per line, in the shape of a struct here.
+namespace bloodline
+
+@derive(std.Json, Eq)
+pub struct Repo {
+    pub name: str
+    pub private: bool
+    pub archived: bool
+    /// This account may merge, close and run things here.
+    pub write: bool
+    /// How this account merges here: `merge`, `squash` or `rebase`.
+    pub method: str
+    pub pushed: i64
+    pub prs: u64
+    pub issues: u64
+    /// Checks on the default branch: `ok`, `bad`, `run`, or empty when it has none.
+    pub state: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Pulls, Issues, Runs }
+
+/// A pull request, an issue or a workflow run: one row of the list. `num` is a run's id.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub kind: str
+    pub repo: str
+    pub num: u64
+    pub title: str
+    pub who: str
+    /// When it last changed, in Unix seconds, and when it began.
+    pub at: i64
+    pub began: i64
+    /// A pull request's checks, or a run's own result: `ok`, `bad`, `run`, `off` or empty.
+    pub state: str
+    /// `open`, `closed` or `merged`; for a run, GitHub's word for its result.
+    pub word: str
+    /// A run's workflow, or the branch a pull request merges into.
+    pub base: str
+    pub branch: str
+    pub draft: bool
+    pub adds: u64
+    pub dels: u64
+    pub review: str
+    pub conflict: bool
+    pub talk: u64
+    pub labels: Vec<str>
+    pub url: str
+}
+
+pub fn Item.is(x: Item, other: Item) -> bool { x.kind == other.kind && x.num == other.num && x.repo == other.repo }
+
+/// `gaf` for `dhcrzf/gaf`.
+pub fn short(repo: str) -> str { (try repo.rsplit_once("/")).ok().map({ move p => p.after }) ?? repo.clone() }
+
+/// One line of what the side panel lists under a heading: a check, a job, a step or a file.
+@derive(std.Json, Eq)
+pub struct Part { pub state: str, pub text: str, pub note: str }
+
+@derive(std.Json, Eq)
+pub struct Remark { pub who: str, pub at: i64, pub did: str, pub body: str }
+
+/// What the side panel adds to the row.
+@derive(std.Json, Eq)
+pub struct Detail {
+    pub body: str
+    /// The commit being shown, so a merge can refuse when someone pushed since.
+    pub sha: str
+    /// Why GitHub would or wouldn't merge it now.
+    pub ready: str
+    pub mine: bool
+    pub parts: Vec<Part>
+    pub files: Vec<Part>
+    pub talk: Vec<Remark>
+}
+
+/// Something that changes GitHub.
+@derive(Eq)
+pub enum Act {
+    Merge { method: str, sha: str }
+    Approve
+    Ready
+    Close
+    Reopen
+    Comment { text: str }
+    Rerun { failed: bool }
+    Cancel
+}
+
+pub enum Job {
+    Repos
+    List { key: str, tab: Tab, query: str }
+    Runs { key: str, repo: str }
+    Look { item: Item }
+    /// A pull request's diff, or the log of a run's failed steps.
+    Text { item: Item }
+    Do { item: Item, act: Act }
+    Create { repo: str, title: str }
+    Browse { url: str }
+}
+
+pub enum Done {
+    Repos { repos: Vec<Repo> }
+    List { key: str, items: Vec<Item> }
+    Look { item: Item, detail: Detail }
+    Text { item: Item, text: str }
+    /// An action went through.
+    Did { item: Item, act: Act }
+    Made { said: str }
+    Quiet
+    Failed { why: str }
+}
+
+/// What came of the request named `key`.
+pub struct Answer { pub key: str, pub done: Done }
+
+/// Names a request, so the same one isn't sent twice at once.
+pub fn Job.key(j: Job) -> str {
+    match j {
+        .Repos => "repos"
+        .List { key, .. } => key.clone()
+        .Runs { key, .. } => key.clone()
+        .Look { item } => "look ${item.repo} ${item.num}"
+        .Text { item } => "text ${item.repo} ${item.num}"
+        .Do { item, .. } => "do ${item.repo} ${item.num}"
+        .Create { repo, .. } => "create $repo"
+        .Browse { url } => "browse $url"
+    }
+}
+
+const DEFS: str = r#"def ts: if . == null then 0 else fromdateiso8601 end;
+def st: if . == null then "" elif . == "SUCCESS" then "ok" elif . == "FAILURE" or . == "ERROR" then "bad" else "run" end;
+def login: if . == null then "ghost" else .login end;
+def ran: if .status != "completed" then "run" elif .conclusion == "success" then "ok" elif (.conclusion | IN("failure", "timed_out", "startup_failure", "action_required")) then "bad" else "off" end;
+def word: if .status != "completed" then .status else .conclusion end | gsub("_"; " ");
+"#
+
+const REPOS_Q: str = r#"query($endCursor: String) { viewer { repositories(first: 50, after: $endCursor, ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], orderBy: {field: PUSHED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { nameWithOwner isPrivate isArchived viewerPermission viewerDefaultMergeMethod pushedAt pullRequests(states: OPEN) { totalCount } issues(states: OPEN) { totalCount } defaultBranchRef { target { ... on Commit { statusCheckRollup { state } } } } } } } }"#
+const REPOS_J: str = r#".data.viewer.repositories.nodes[] | {name: .nameWithOwner, private: .isPrivate, archived: .isArchived, write: (.viewerPermission | IN("ADMIN", "MAINTAIN", "WRITE")), method: (.viewerDefaultMergeMethod | ascii_downcase), pushed: (.pushedAt | ts), prs: .pullRequests.totalCount, issues: .issues.totalCount, state: (.defaultBranchRef.target.statusCheckRollup.state | st)}"#
+
+const PULLS_Q: str = r#"query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest { number title state isDraft url createdAt updatedAt additions deletions headRefName baseRefName reviewDecision mergeable author { login } repository { nameWithOwner } comments { totalCount } labels(first: 4) { nodes { name } } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }"#
+const PULLS_J: str = r#".data.search.nodes[] | {kind: "pr", repo: .repository.nameWithOwner, num: .number, title, who: (.author | login), at: (.updatedAt | ts), began: (.createdAt | ts), state: (.commits.nodes[0].commit.statusCheckRollup.state | st), word: (.state | ascii_downcase), base: .baseRefName, branch: .headRefName, draft: .isDraft, adds: .additions, dels: .deletions, review: ((.reviewDecision // "") | ascii_downcase | gsub("_"; " ")), conflict: (.mergeable == "CONFLICTING"), talk: .comments.totalCount, labels: [.labels.nodes[].name], url}"#
+
+const ISSUES_Q: str = r#"query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on Issue { number title state url createdAt updatedAt author { login } repository { nameWithOwner } comments { totalCount } labels(first: 4) { nodes { name } } } } } }"#
+const ISSUES_J: str = r#".data.search.nodes[] | {kind: "issue", repo: .repository.nameWithOwner, num: .number, title, who: (.author | login), at: (.updatedAt | ts), began: (.createdAt | ts), state: "", word: (.state | ascii_downcase), base: "", branch: "", draft: false, adds: 0, dels: 0, review: "", conflict: false, talk: .comments.totalCount, labels: [.labels.nodes[].name], url}"#
+
+const RUNS_J: str = r#".workflow_runs[] | {kind: "run", repo: .repository.full_name, num: .id, title: .display_title, who: (.actor | login), at: (.updated_at | ts), began: (.run_started_at | ts), state: ran, word: word, base: (.name // ""), branch: (.head_branch // ""), draft: false, adds: 0, dels: 0, review: .event, conflict: false, talk: .run_attempt, labels: [], url: .html_url}"#
+
+const PULL_Q: str = r#"query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) { pullRequest(number: $n) { body headRefOid mergeStateStatus viewerDidAuthor comments(last: 40) { nodes { author { login } body createdAt } } reviews(last: 40) { nodes { author { login } state body submittedAt } } files(first: 100) { nodes { path additions deletions } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } } } }"#
+const PULL_J: str = r#".data.repository.pullRequest | {body: (.body // ""), sha: .headRefOid, ready: (.mergeStateStatus | ascii_downcase), mine: .viewerDidAuthor,
+parts: [(.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // [])[] | if .context then {state: (.state | st), text: .context, note: (.state | ascii_downcase)} else {status: (.status | ascii_downcase), conclusion: ((.conclusion // "") | ascii_downcase), name} | {state: ran, text: .name, note: word} end],
+files: [(.files.nodes // [])[] | {state: "", text: .path, note: "+\(.additions) −\(.deletions)"}],
+talk: ([.comments.nodes[] | {who: (.author | login), at: (.createdAt | ts), did: "commented", body}] + [.reviews.nodes[] | select(.body != "" or .state != "COMMENTED") | {who: (.author | login), at: (.submittedAt | ts), did: ({APPROVED: "approved", CHANGES_REQUESTED: "asked for changes", DISMISSED: "had a review dismissed", PENDING: "has a draft review"}[.state] // "reviewed"), body}] | sort_by(.at))}"#
+
+const ISSUE_Q: str = r#"query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) { issue(number: $n) { body viewerDidAuthor comments(last: 60) { nodes { author { login } body createdAt } } } } }"#
+const ISSUE_J: str = r#".data.repository.issue | {body: (.body // ""), sha: "", ready: "", mine: .viewerDidAuthor, parts: [], files: [], talk: [.comments.nodes[] | {who: (.author | login), at: (.createdAt | ts), did: "commented", body}]}"#
+
+const JOBS_J: str = r#"def took: if .started_at == null or .completed_at == null then "" else ((.completed_at | ts) - (.started_at | ts)) | if . < 60 then "\(.)s" else "\(. / 60 | floor)m \(. % 60)s" end end;
+{body: "", sha: "", ready: "", mine: false, files: [], talk: [], parts: [.jobs[] | {state: ran, text: .name, note: (if .status == "completed" then took else word end)}, (select(ran == "bad" or ran == "run") | (.steps // [])[] | select(.status != "queued" and .conclusion != "skipped") | {state: ran, text: ("  " + .name), note: took})]}"#
+
+priv fn graphql(query: str, jq: str, vars: Vec<str>) -> Vec<str> {
+    let a: Vec<str> = ["api", "graphql", "-f", "query=$query", "--jq", "$DEFS$jq"]
+    for x in vars { a.push(x.clone()) }
+    a
+}
+
+priv fn owner_vars(x: Item) -> Vec<str> {
+    let owner = (try x.repo.split_once("/")).ok().map({ move p => p.before }) ?? ""
+    ["-f", "o=$owner", "-f", "r=${short(x.repo)}", "-F", "n=${x.num}"]
+}
+
+/// The arguments that carry out `act`. Text goes in as `--flag=text`, so none of it can be taken
+/// for a flag.
+pub fn act_args(x: Item, act: Act) -> Vec<str> {
+    let n = "${x.num}"
+    let on = "--repo=${x.repo}"
+    let noun = if x.kind == "pr" { "pr" } else { "issue" }
+    match act {
+        .Merge { method, sha } => ["pr", "merge", n, on, "--$method", "--match-head-commit=$sha"]
+        .Approve => ["pr", "review", n, on, "--approve"]
+        .Ready => ["pr", "ready", n, on]
+        .Close => [noun, "close", n, on]
+        .Reopen => [noun, "reopen", n, on]
+        .Comment { text } => [noun, "comment", n, on, "--body=$text"]
+        .Rerun { failed } => if failed { ["run", "rerun", n, on, "--failed"] } else { ["run", "rerun", n, on] }
+        .Cancel => ["run", "cancel", n, on]
+    }
+}
+
+/// The row as it is once `act` went through, shown until GitHub's own answer arrives.
+pub fn act_on(x: Item, act: Act) -> Item {
+    let y = x.clone()
+    match act {
+        .Merge { .. } => y.word = "merged"
+        .Close => y.word = "closed"
+        .Reopen => y.word = "open"
+        .Ready => y.draft = false
+        .Approve => y.review = "approved"
+        .Comment { .. } => y.talk += 1
+        .Rerun { .. } => { y.word = "queued"; y.state = "run" }
+        .Cancel => y.word = "cancelling"
+    }
+    y
+}
+
+/// What to say once `act` went through.
+pub fn act_said(x: Item, act: Act) -> str {
+    let what = if x.kind == "run" { x.base.clone() } else { "${short(x.repo)} #${x.num}" }
+    match act {
+        .Merge { .. } => "Merged $what"
+        .Approve => "Approved $what"
+        .Ready => "Marked $what ready for review"
+        .Close => "Closed $what"
+        .Reopen => "Reopened $what"
+        .Comment { .. } => "Commented on $what"
+        .Rerun { .. } => "Started $what again"
+        .Cancel => "Cancelling $what"
+    }
+}
+
+/// The arguments of `gh` for each request.
+pub fn job_args(j: Job) -> Vec<str> {
+    match j {
+        .Repos => { let a = graphql(REPOS_Q, REPOS_J, []); a.push("--paginate"); a }
+        .List { tab, query, .. } => if tab == .Pulls { graphql(PULLS_Q, PULLS_J, ["-f", "q=$query"]) } else { graphql(ISSUES_Q, ISSUES_J, ["-f", "q=$query"]) }
+        .Runs { repo, .. } => ["api", "repos/$repo/actions/runs?per_page=40", "--jq", "$DEFS$RUNS_J"]
+        .Look { item } => if item.kind == "pr" { graphql(PULL_Q, PULL_J, owner_vars(item)) }
+            else if item.kind == "issue" { graphql(ISSUE_Q, ISSUE_J, owner_vars(item)) }
+            else { ["api", "repos/${item.repo}/actions/runs/${item.num}/jobs?per_page=100", "--jq", "$DEFS$JOBS_J"] }
+        .Text { item } => if item.kind == "pr" { ["pr", "diff", "${item.num}", "--repo=${item.repo}"] } else { ["run", "view", "${item.num}", "--repo=${item.repo}", "--log-failed"] }
+        .Do { item, act } => act_args(item, act)
+        .Create { repo, title } => ["issue", "create", "--repo=$repo", "--title=$title", "--body="]
+        .Browse { .. } => []
+    }
+}
+
+/// The first line of what a program said went wrong, without its own name in front.
+pub fn complaint(err: str) -> str {
+    for line in err.lines() {
+        let s = line.trim()
+        if s.is_empty() { continue }
+        if s.starts_with("gh: ") { return s[4..].clone() }
+        return s
+    }
+    "gh stopped without saying why"
+}
+
+/// Every line of `text` as a `T`.
+pub fn decode_lines<T: std.Json>(text: str) -> Vec<T> fails { std.json.Bad } {
+    let out: Vec<T> = []
+    for line in text.lines() { if !line.trim().is_empty() { out.push(std.json.decode<T>(line)?) } }
+    out
+}
+
+/// Turns the output of the request's `gh` run into an answer.
+pub fn answer(j: Job, out: str) -> Done fails { std.json.Bad } {
+    match j {
+        .Repos => .Repos { repos: decode_lines<Repo>(out)? }
+        .List { key, .. } => .List { key: key.clone(), items: decode_lines<Item>(out)? }
+        .Runs { key, .. } => .List { key: key.clone(), items: decode_lines<Item>(out)? }
+        .Look { item } => .Look { item: item.clone(), detail: std.json.decode<Detail>(out)? }
+        .Text { item } => .Text { item: item.clone(), text: out.clone() }
+        .Do { item, act } => .Did { item: item.clone(), act: act.clone() }
+        .Create { repo, title } => .Made { said: "Opened “$title” in ${short(repo)}" }
+        .Browse { .. } => .Quiet
+    }
+}
+
+/// Carries out one request with the program `gh`.
+pub fn run_job(gh: str, j: Job) -> Done needs { std.sys.Process } {
+    let cmd = if j is .Browse { url } { std.sys.Command { args: [url.clone()], ..std.sys.command("xdg-open") } }
+        else { std.sys.Command { args: job_args(j), timeout_ns: 90000000000, ..std.sys.command(gh) } }
+    try {
+        let got = std.sys.Process.run(cmd)?
+        answer(j, got.stdout)?
+    } catch {
+        std.sys.Nonzero { output } => .Failed { why: complaint(output.stderr) }
+        std.sys.IoError { kind, .. } => .Failed { why: if kind == .NotFound { "The GitHub CLI, gh, isn't installed" } else if kind == .TimedOut { "GitHub took too long to answer" } else { "Couldn't start gh" } }
+        std.json.Bad { .. } => .Failed { why: "GitHub sent an answer this version doesn't understand" }
+    }
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodline
+Comment=Your GitHub pull requests, issues and workflow runs
+Exec=bloodline
+Icon=bloodline
+Categories=Development;
+Keywords=github;git;pull request;issue;actions;workflow;ci;

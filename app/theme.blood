@@ -1,0 +1,67 @@
+/// The window's colors, taken from the desktop's Omarchy theme when there is one.
+namespace bloodline
+
+pub struct Palette {
+    pub bg: ui.Color
+    /// A step up from the background: buttons and the selected row.
+    pub raised: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub faint: ui.Color
+    /// Failed, removed, dangerous.
+    pub bad: ui.Color
+    /// Passed, added.
+    pub good: ui.Color
+    /// Still going.
+    pub busy: ui.Color
+    pub link: ui.Color
+}
+
+/// What a theme without a real red gets for failures. Everything else follows the theme, gray or not.
+const BLOOD: u32 = 0xF0384A
+
+/// `#RRGGBB` for `key` in a theme's `colors.toml`.
+pub fn theme_color(toml: str, key: str) -> Option<u32> {
+    for line in toml.lines() {
+        if !line.starts_with(key) { continue }
+        let rest = line[key.len()..].trim()
+        if !rest.starts_with("=") { continue }
+        let .Some(hash) = (try rest.find("#")).ok() else { return .None }
+        if rest.len() < hash + 7 { return .None }
+        let rgb: u32 = 0
+        for i in hash + 1..hash + 7 {
+            let c = rest.byte(i)
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            rgb = rgb * 16 + d.to_u32()
+        }
+        return .Some(rgb)
+    }
+    .None
+}
+
+/// How far a color is from gray, 0 to 255.
+pub fn chroma(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 255
+    let g = (rgb >> 8) & 255
+    let b = rgb & 255
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+pub fn Palette.from_theme(toml: str) -> Palette {
+    let red = theme_color(toml, "red") ?? BLOOD
+    let bg = ui.Color.from_rgb(theme_color(toml, "background") ?? 0x0E0D0F, 1.0)
+    let fg = ui.Color.from_rgb(theme_color(toml, "foreground") ?? 0xE6E1E3, 1.0)
+    Palette {
+        bg
+        raised: ui.Color.over_srgb(bg, fg, 0.09)
+        line: ui.Color.over_srgb(bg, fg, 0.12)
+        text: fg
+        dim: ui.Color.over_srgb(bg, fg, 0.62)
+        faint: ui.Color.over_srgb(bg, fg, 0.40)
+        bad: ui.Color.from_rgb(if chroma(red) < 48 { BLOOD } else { red }, 1.0)
+        good: ui.Color.from_rgb(theme_color(toml, "green") ?? 0x8FBF8A, 1.0)
+        busy: ui.Color.from_rgb(theme_color(toml, "yellow") ?? 0xDDB878, 1.0)
+        link: ui.Color.from_rgb(theme_color(toml, "blue") ?? 0x7FA8D9, 1.0)
+    }
+}

@@ -1,0 +1,208 @@
+/// Text for the side panel: Markdown, diffs and logs as lines that fit it.
+namespace bloodline
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Text, Head, Dim, Code, Quote, Add, Del, Hunk, Mark }
+
+/// One row of the side panel. `state` draws a check mark or a cross in front, `note` sits at the
+/// right edge.
+@derive(Eq, Show)
+pub struct Line { pub ink: Ink, pub text: str, pub state: str = "", pub note: str = "" }
+
+/// `s` cut to `n` characters, ending in `…` when something is missing.
+pub fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let count: u64 = 0
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        if count + 1 == n { cut = i }
+        count += 1
+    }
+    if count <= n { return s.clone() }
+    if n == 0 { "" } else { "${s[..cut]}…" }
+}
+
+/// How many characters `s` has.
+pub fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.is_char_boundary(i) { n += 1 } }
+    n
+}
+
+/// Adds `s` to `out` in rows of at most `width` characters. Prose breaks at spaces where it can;
+/// code breaks at the edge, so its spacing stays true.
+pub fn wrap(mut out: Vec<Line>, s: str, width: u64, ink: Ink) {
+    let start: u64 = 0
+    let count: u64 = 0
+    // The last space in this row, and how many characters came before it.
+    let gap: Option<(u64, u64)> = .None
+    let prose = !(ink is .Code | .Add | .Del | .Hunk)
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        if count >= width {
+            match gap {
+                .Some((at, before)) => { out.push(Line { ink, text: s[start..at].clone() }); start = at + 1; count -= before + 1 }
+                .None => { out.push(Line { ink, text: s[start..i].clone() }); start = i; count = 0 }
+            }
+            gap = .None
+        }
+        if prose && s.byte(i) == ' ' && i > start { gap = .Some((i, count)) }
+        count += 1
+    }
+    out.push(Line { ink, text: s[start..].clone() })
+}
+
+/// `s` without HTML tags and with the few entities GitHub writes turned back.
+pub fn untag(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let open = at
+        while open < s.len() && !(s.byte(open) == '<' && open + 1 < s.len() && (s.byte(open + 1) == '/' || std.text.is_ascii_alpha(s.byte(open + 1)))) { open += 1 }
+        out.push(s[at..open])
+        let close = open
+        while close < s.len() && s.byte(close) != '>' { close += 1 }
+        if open < s.len() && close == s.len() { out.push(s[open..]) }
+        at = close + 1
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#64;", "@").replace("&amp;", "&")
+}
+
+/// `[text](url)` as `text`, and bold without its stars.
+pub fn plain(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == '[' {
+            let end = at
+            while end < s.len() && s.byte(end) != ']' { end += 1 }
+            if end + 1 < s.len() && s.byte(end + 1) == '(' {
+                let close = end
+                while close < s.len() && s.byte(close) != ')' { close += 1 }
+                if close < s.len() {
+                    out.push(s[at + 1..end])
+                    at = close + 1
+                    continue
+                }
+            }
+        }
+        let next = at + 1
+        while next < s.len() && s.byte(next) != '[' { next += 1 }
+        out.push(s[at..next])
+        at = next
+    }
+    out.replace("**", "").replace("![", "[")
+}
+
+/// Adds a Markdown text to `out`. It keeps what helps reading (headings, lists, quotes, code) and
+/// drops the rest of the markup.
+pub fn markdown(mut out: Vec<Line>, body: str, width: u64) {
+    let fenced = false
+    let hidden = false
+    let blank = true
+    for raw in body.lines() {
+        let line = raw.trim_end()
+        if line.trim().starts_with("```") { fenced = !fenced; continue }
+        if fenced { wrap(mut out, line.replace("\t", "    "), width, .Code); blank = false; continue }
+        if hidden { hidden = !line.contains("-->"); continue }
+        if line.trim().starts_with("<!--") { hidden = !line.contains("-->"); continue }
+        let s = plain(untag(line))
+        let bare = s.trim()
+        let tag = line.trim().lower()
+        if bare.is_empty() {
+            if !blank { out.push(Line { ink: .Text, text: "" }) }
+            blank = true
+            continue
+        }
+        blank = false
+        if bare.starts_with("#") {
+            let n: u64 = 0
+            while n < bare.len() && bare.byte(n) == '#' { n += 1 }
+            wrap(mut out, bare[n..].trim(), width, .Head)
+        } else if tag.starts_with("<summary") || tag.starts_with("<h1") || tag.starts_with("<h2") || tag.starts_with("<h3") || tag.starts_with("<h4") { wrap(mut out, bare, width, .Head) }
+        else if tag.starts_with("<li") { wrap(mut out, "• $bare", width, .Text) }
+        else if bare.starts_with(">") { wrap(mut out, bare[1..].trim(), width, .Quote) }
+        else if bare.starts_with("- [ ] ") { wrap(mut out, "☐ ${bare[6..]}", width, .Text) }
+        else if bare.starts_with("- [x] ") { wrap(mut out, "☑ ${bare[6..]}", width, .Text) }
+        else if bare.starts_with("- ") || bare.starts_with("* ") {
+            let pad = s.len() - s.trim_start().len()
+            wrap(mut out, "${if pad > 1 { "  " } else { "" }}• ${bare[2..]}", width, .Text)
+        } else { wrap(mut out, bare, width, .Text) }
+    }
+    let n = out.len()
+    while n > 0 && out[n - 1].text.is_empty() { n -= 1 }
+    out.truncate(n)
+}
+
+/// The most rows of a diff or a log to lay out. The rest is a click away on GitHub.
+const LONGEST: u64 = 6000
+
+/// A diff with a heading for each file.
+pub fn diff(mut out: Vec<Line>, text: str, width: u64) {
+    for raw in text.lines() {
+        if out.len() > LONGEST { out.push(Line { ink: .Dim, text: "… the rest is on GitHub" }); return }
+        let line = raw.trim_end().replace("\t", "    ")
+        if line.starts_with("diff --git ") {
+            if out.len() > 0 { out.push(Line { ink: .Text, text: "" }) }
+            let name = (try line.rsplit_once(" b/")).ok().map({ move p => p.after }) ?? line.clone()
+            wrap(mut out, name, width, .Head)
+        } else if line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") { continue }
+        else if line.starts_with("@@") { wrap(mut out, line, width, .Hunk) }
+        else if line.starts_with("+") { wrap(mut out, line, width, .Add) }
+        else if line.starts_with("-") { wrap(mut out, line, width, .Del) }
+        else { wrap(mut out, line, width, .Code) }
+    }
+}
+
+/// `s` without terminal color codes.
+pub fn uncolor(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let esc = at
+        while esc < s.len() && s.byte(esc) != 0x1B { esc += 1 }
+        out.push(s[at..esc])
+        while esc < s.len() && !std.text.is_ascii_alpha(s.byte(esc)) { esc += 1 }
+        at = esc + 1
+    }
+    out
+}
+
+/// The log of failed steps, which `gh` prints as `job<tab>step<tab>time text`. Errors stand out, and
+/// the runner's own bookkeeping goes.
+pub fn log(mut out: Vec<Line>, text: str, width: u64) {
+    let all = text.lines()
+    let from = if all.len() > LONGEST { all.len() - LONGEST } else { 0 }
+    if from > 0 { out.push(Line { ink: .Dim, text: "… the first $from lines are on GitHub" }) }
+    let last = ""
+    for i in from..all.len() {
+        let cells = all[i].splitn("\t", 3)
+        if cells.len() < 3 { continue }
+        if cells[0] != last {
+            if out.len() > 0 { out.push(Line { ink: .Text, text: "" }) }
+            last = cells[0].clone()
+            wrap(mut out, last, width, .Head)
+        }
+        // The time ends at the first space.
+        let said = (try cells[2].split_once(" ")).ok().map({ move p => p.after }) ?? ""
+        let s = uncolor(said).replace("\t", "    ").trim_end()
+        if s.starts_with("##[error]") { wrap(mut out, s[9..], width, .Del) }
+        else if s.starts_with("##[group]") { wrap(mut out, s[9..], width, .Hunk) }
+        else if s.starts_with("##[endgroup]") { continue }
+        else { wrap(mut out, s, width, .Code) }
+    }
+}
+
+/// How long ago `t` was, short: `now`, `5m`, `3h`, `2d`, `4mo`, `1y`.
+pub fn ago(now: i64, t: i64) -> str {
+    let s = if now > t { now - t } else { 0 }
+    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" }
+    else if s < 86400 * 60 { "${s / 86400}d" } else if s < 86400 * 365 { "${s / 2592000}mo" } else { "${s / 31536000}y" }
+}
+
+/// A run's length: `42s`, `7m 12s`, `1h 5m`.
+pub fn lasted(secs: i64) -> str {
+    let s = if secs > 0 { secs } else { 0 }
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s % 3600 / 60}m" }
+}
