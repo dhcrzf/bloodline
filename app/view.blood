@@ -31,16 +31,18 @@ pub struct Plan {
     pub body_h: f32
     pub list_h: f32
     pub lines_h: f32
+    /// The part of the panel that starts a workflow below its heading.
+    pub launch_h: f32
 }
 
 pub fn Plan.of(s: App) -> Plan {
     let nav_w: f32 = if s.w >= 1000.0 { NAV_W } else { 0.0 }
     let w = s.w - nav_w
-    let open = s.picked is .Some(_)
+    let open = s.picked is .Some(_) || s.launch.is_open()
     let list_w = if !open { w } else if w >= 860.0 { std.f32.floor(std.f32.min(640.0, w * 0.42)) } else { 0.0 }
     let body_h = s.h - HEAD_H - FOOT_H
     let reply: f32 = if s.can_comment() { REPLY_H } else { 0.0 }
-    Plan { nav_w, list_w, side_w: if open { w - list_w } else { 0.0 }, body_h, list_h: std.f32.max(ROW_H, body_h - TOOLS_H), lines_h: std.f32.max(LINE_H, body_h - TOP_H - AIR - reply) }
+    Plan { nav_w, list_w, side_w: if open { w - list_w } else { 0.0 }, body_h, list_h: std.f32.max(ROW_H, body_h - TOOLS_H), lines_h: std.f32.max(LINE_H, body_h - TOP_H - AIR - reply), launch_h: std.f32.max(LINE_H, body_h - TOOLS_H - AIR) }
 }
 
 /// How many characters of the 12.5-point monospace text fit in `w` points.
@@ -101,7 +103,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             if plan.list_w > 0.0 { list(s, plan, t, mut v) }
             if plan.side_w > 0.0 {
                 if plan.list_w > 0.0 { upright(p, "r2", mut v) }
-                side(s, plan, t, mut v)
+                if s.launch.is_open() { launching(s, s.launch, plan, t, mut v) } else { side(s, plan, t, mut v) }
             }
         }
         footer(s, t, mut v)
@@ -116,6 +118,13 @@ fn shortcuts(s: App, mut v: ui.View<Msg>) {
     v.key(.PageDown, ui.Mods {}, .ScrollSide(400.0))
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Type(.Filter))
     if s.typing != .None { v.key(.Enter, ui.Mods {}, .Enter); return }
+    if s.launch.is_open() {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Tab, ui.Mods {}, .Move(1))
+        v.key(.Tab, ui.Mods { shift: true }, .Move(-1))
+        if s.launch.on_flag() { v.key(.Space, ui.Mods {}, .Enter) }
+        return
+    }
     if s.asking is .Some(act) { v.key(.Enter, ui.Mods {}, .Send(act.clone())) }
     v.key(.Char { ch: '/' }, ui.Mods {}, .Type(.Filter))
     v.key(.Char { ch: 'k' }, ui.Mods {}, .Move(-1))
@@ -129,7 +138,7 @@ fn shortcuts(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'b' }, ui.Mods {}, .Nav)
     v.key(.Char { ch: 'd' }, ui.Mods {}, .Page(!s.page))
     v.key(.Char { ch: 'c' }, ui.Mods {}, .Type(.Comment))
-    v.key(.Char { ch: 'n' }, ui.Mods {}, .Type(.Title))
+    v.key(.Char { ch: 'n' }, ui.Mods {}, if s.tab == .Runs { Msg.Launch } else { Msg.Type(.Title) })
     v.key(.Char { ch: 'm' }, ui.Mods {}, .Default(.Merge))
     v.key(.Char { ch: 'a' }, ui.Mods {}, .Default(.Approve))
     v.key(.Char { ch: 'x' }, ui.Mods {}, .Default(.Close))
@@ -299,6 +308,7 @@ fn list(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
                 if s.typing == .Title { input(p, "title", "Title of the new issue", s.title, true, .Title, mut v) }
                 else { input(p, "filter", if s.capped() { "/ to filter the newest 100" } else { "/ to filter" }, s.filter, s.typing == .Filter, .Filter, mut v) }
                 if s.tab == .Issues && !s.scope.is_empty() && s.typing != .Title { chip(p, "new", "New", false, mut v, .Type(.Title)) }
+                if s.tab == .Runs { chip(p, "launch", "Run workflow", s.launch.is_open(), mut v, .Launch) }
                 chip(p, "flip", if s.tab == .Runs { "Failed" } else { "Closed" }, s.flipped, mut v, .Flip)
             }
         }
@@ -325,15 +335,22 @@ fn list(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
 /// A text box. Until it has the keyboard it's a button that looks like one, so letters elsewhere
 /// stay shortcuts.
 fn input(p: Palette, key: str, hint: str, value: str, live: bool, what: Typing, mut v: ui.View<Msg>) {
-    let edge = ui.Style { font: mono(SIZE, .Left), color: .Some(p.text), bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) }
     if live {
-        let st = v.style(ui.Style { border: .Some(p.dim), ..edge })
+        let st = v.style(ui.Style { border: .Some(p.dim), ..edge(p) })
         v.field(key, hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st }) { move x => match what { .Comment => Msg.Draft(move x), .Title => Msg.Title(move x), _ => Msg.Filter(move x) } }
         return
     }
-    let empty = value.is_empty()
-    let st = v.style(ui.Style { color: .Some(if empty { p.faint } else { p.text }), hover_border: .Some(p.dim), hover_bg: .Some(p.bg), text_trim: .Cap, ..edge })
-    v.button_box("open", if empty { hint.clone() } else { clip(value, 60) }, .Fill, .Fixed(28.0), st, .Type(what))
+    still(p, if value.is_empty() { hint.clone() } else { clip(value, 60) }, value.is_empty(), false, mut v, .Type(what))
+}
+
+/// The box around text that can be typed. Without a little padding above and below, `ui` takes it
+/// for a box of several rows and puts the text at its top.
+fn edge(p: Palette) -> ui.Style { ui.Style { font: mono(SIZE, .Left), color: .Some(p.text), bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 5.0, pad: ui.Insets.xy(9.0, 1.0) } }
+
+/// A button that looks like a text box. `on` marks the one the keyboard is on.
+priv fn still(p: Palette, label: str, hint: bool, on: bool, mut v: ui.View<Msg>, move msg: Msg) {
+    let st = v.style(ui.Style { color: .Some(if hint { p.faint } else { p.text }), border: .Some(if on { p.dim } else { p.line }), hover_border: .Some(p.dim), hover_bg: .Some(p.bg), text_trim: .Cap, ..edge(p) })
+    v.button_box("open", label, .Fill, .Fixed(28.0), st, move msg)
 }
 
 /// What a row says on its right edge: the one thing most worth knowing.
@@ -487,6 +504,153 @@ fn side(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
     }
 }
 
+/// What an input is for, in at most three rows.
+fn about(text: str, chars: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if text.is_empty() { return out }
+    wrap(mut out, text, chars, .Dim)
+    if out.len() > 3 { out[2].text = clip("${out[2].text} …", chars); out.truncate(3) }
+    out
+}
+
+/// How tall row `i` of the form is: the branch, an input, or the button.
+pub fn form_h(l: Launch, i: u64, chars: u64) -> f32 {
+    if l.flow is .Some(f) && i > 0 && i <= f.inputs.len() {
+        let said = about(f.inputs[i - 1].about, chars).len()
+        return 66.0 + if said > 0 { said.to_f32() * 18.0 + 4.0 } else { 0.0 }
+    }
+    if i == 0 { 66.0 } else { 44.0 }
+}
+
+/// The panel that starts a workflow: a heading, then a list to pick from or the form.
+fn launching(s: App, l: Launch, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let w = if plan.list_w > 0.0 { plan.side_w - 1.0 } else { plan.side_w }
+    let chars = plan.side_chars()
+    let form = l.stage == .Form
+    let title = match l.stage {
+        .Repo => "Run a workflow in…"
+        .Flow => "Run a workflow in ${short(l.repo)}"
+        .Branch => "Run on which branch?"
+        .Choice { ix } => if l.flow is .Some(f) { f.inputs[ix].name.clone() } else { "" }
+        .Form | .Shut => if l.flow is .Some(f) { f.name.clone() } else { "" }
+    }
+    v.col("launch", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.col("head", ui.Box { h: .Fixed(TOOLS_H - 1.0), pad: ui.Insets { left: PAD, top: 9.0, right: PAD, bottom: 0.0, specified: true }, gap: 7.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("title", clip(title, chars - 5), .Fill, .Fixed(18.0), t.strong)
+                chip(p, "shut", "×", false, mut v, .Shut)
+            }
+            v.row("find", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+                if form {
+                    let file = if l.flow is .Some(f) { f.file.clone() } else { "" }
+                    v.text_box("where", clip("${l.repo} · $file", chars - 12), .Fill, .Fixed(18.0), t.dim)
+                    chip(p, "back", "Back", true, mut v, .Escape)
+                } else {
+                    let st = v.style(ui.Style { border: .Some(p.dim), color: .Some(if l.find.is_empty() { p.faint } else { p.text }), ..edge(p) })
+                    v.field("choose", if l.stage == .Branch { "Type to filter, or name a tag" } else { "Type to filter" }, l.find, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st }) { move x => Msg.Find(move x) }
+                    if l.stage is .Branch | .Choice { .. } { chip(p, "back", "Back", true, mut v, .Escape) }
+                }
+            }
+        }
+        rule(p, "r", mut v)
+        v.spacer("air", .Fill, .Fixed(AIR))
+        let h = plan.launch_h
+        v.stack("text", ui.Box { h: .Fixed(h) }) { mut v =>
+            if form {
+                let count = l.asks() + 2
+                v.list("form", ui.Box { h: .Fixed(h) }, ui.ListAt { first: 0, end: count, anchor: 0, top: -s.scroll_side, sticky: .None, count }) { mut v =>
+                    for i in 0..count { form_row(s, l, i, w - PAD * 2.0, chars, t, mut v) }
+                }
+            } else {
+                let rows = s.choices()
+                let at = window_of(s.scroll_side, rows.len(), NAV_H, h)
+                v.list("rows", ui.Box { h: .Fixed(h) }, at) { mut v =>
+                    for i in at.first..at.end {
+                        v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, i == l.at, mut v) }) { mut v =>
+                            v.on_click(.Reach(i))
+                            let text = clip(rows[i].text, chars)
+                            v.text_box("text", text, .Fill, .Fixed(18.0), t.text)
+                            // The note gives way to the name.
+                            let room = if chars > letters(text) + 2 { chars - letters(text) - 2 } else { 0 }
+                            let note = clip(rows[i].note, room)
+                            v.text_box("note", note, .Fixed(letters(note).to_f32() * 7.5 + 2.0), .Fixed(18.0), t.faint_right)
+                        }
+                    }
+                }
+                if rows.len() == 0 {
+                    let key = "flows ${l.repo} ${l.branch}"
+                    let why = if s.pending.contains(key) || (l.stage == .Repo && s.loading()) { "Asking GitHub…" } else if s.errors.get_cloned(key) is .Some(e) { e }
+                        else if !l.find.is_empty() { "Nothing here matches “${l.find}”" } else { "Nothing here can be started by hand" }
+                    v.text_box("none", clip(why, chars), .Fill, .Fixed(80.0), v.style(ink(mono(SIZE, .Center), p.dim)))
+                }
+            }
+            thumb(p, s.scroll_side, 1, s.launch_tall(), h, mut v)
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.ScrollSide(dy)), _ => .Pass } }
+    }
+}
+
+/// A row of the form: a name, what it's for, and the box, buttons or list that sets it.
+fn form_row(s: App, l: Launch, i: u64, w: f32, chars: u64, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let on = l.at == i
+    let .Some(f) = l.flow else { return }
+    v.col_ix(i, ui.Box { h: .Fixed(form_h(l, i, chars)), pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if i > f.inputs.len() {
+            v.row("go", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+                // As in the side panel, the question takes the button's place.
+                if l.sure {
+                    v.text_box("ask", clip("Run it on ${l.branch}?", if chars > 26 { chars - 26 } else { 4 }), .Fill, .Fixed(18.0), t.text)
+                    chip(p, "no", "Cancel", true, mut v, .Escape)
+                    let st = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, bg: .Some(p.bad), hover_bg: .Some(ui.Color.mix_srgb(p.bad, p.text, 0.15)), color: .Some(p.bg), pad: ui.Insets.zero() }
+                    v.button_box("yes", "Run", .Fixed(60.0), .Fixed(26.0), v.style(st), .Reach(i))
+                } else {
+                    let busy = s.pending.contains("launch ${l.repo}")
+                    let st = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, bg: .Some(p.raised), color: .Some(if busy { p.dim } else { p.text }), border_w: 1.0, border: .Some(if on { p.dim } else { p.raised }), hover_border: .Some(p.dim), hover_bg: .Some(p.raised), pad: ui.Insets.zero() }
+                    v.button_box("run", if busy { "Starting…" } else { "Run workflow" }, .Fixed(120.0), .Fixed(28.0), v.style(st), .Reach(i))
+                }
+            }
+            return
+        }
+        let name = if i == 0 { "Branch" } else { f.inputs[i - 1].name.clone() }
+        v.row("name", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("text", clip(name, chars - 10), .Fill, .Fixed(18.0), t.text)
+            if i > 0 && f.inputs[i - 1].needed && f.inputs[i - 1].kind != .Flag { v.text_box("needed", "required", .Fixed(70.0), .Fixed(18.0), t.faint_right) }
+        }
+        if i > 0 {
+            let said = about(f.inputs[i - 1].about, chars)
+            for n in 0..said.len() { v.row_at("about", n, ui.Box { w: .Fixed(w), h: .Fixed(18.0) }) { mut v => v.text_box("text", said[n].text, .Fixed(w), .Fixed(18.0), t.dim) } }
+            if said.len() > 0 { v.spacer("gap", .Fill, .Fixed(4.0)) }
+        }
+        v.row("ask", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+            if i > 0 && l.is_flag(i - 1) {
+                let yes = l.values[i - 1] == "true"
+                side_of(p, "yes", "Yes", yes, on, mut v, .Value(i - 1, "true"))
+                side_of(p, "no", "No", !yes, on, mut v, .Value(i - 1, "false"))
+                return
+            }
+            let value = if i == 0 { l.branch.clone() } else { l.values[i - 1].clone() }
+            if i > 0 && l.options(i - 1).len() == 0 {
+                let hint = if f.inputs[i - 1].kind == .Number { "A number" } else { "Empty" }
+                if on && s.typing == .None {
+                    let st = v.style(ui.Style { border: .Some(p.dim), color: .Some(if value.is_empty() { p.faint } else { p.text }), ..edge(p) })
+                    v.field("value", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: st }) { move x => Msg.Value(i - 1, move x) }
+                } else { still(p, if value.is_empty() { hint } else { clip(value, chars - 3) }, value.is_empty(), false, mut v, .Reach(i)) }
+                return
+            }
+            // A list to pick from opens in the form's place.
+            still(p, if value.is_empty() { "None  ▾" } else { "${clip(value, chars - 6)}  ▾" }, false, on, mut v, .Reach(i))
+        }
+    }
+}
+
+/// One side of a yes or no.
+priv fn side_of(p: Palette, key: str, label: str, chosen: bool, on: bool, mut v: ui.View<Msg>, move msg: Msg) {
+    let st = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, pad: ui.Insets.zero(), bg: .Some(if chosen { p.raised } else { p.bg }), color: .Some(if chosen { p.text } else { p.dim }), border_w: 1.0, border: .Some(if chosen && on { p.dim } else if chosen { p.raised } else { p.bg }), hover_bg: .Some(p.raised), hover_color: .Some(p.text) }
+    v.button_box(key, label, .Fixed(52.0), .Fixed(28.0), v.style(st), move msg)
+}
+
 fn line(p: Palette, l: Line, i: u64, w: f32, t: Type, mut v: ui.View<Msg>) {
     let st = match l.ink { .Text | .Mark => t.text, .Head => t.strong, .Dim => t.dim, .Code => t.code, .Quote => t.dim, .Add => t.add, .Del => t.del, .Hunk => t.hunk }
     // Added and removed lines are tinted too, so a gray theme still tells them apart.
@@ -512,7 +676,7 @@ fn footer(s: App, t: Type, mut v: ui.View<Msg>) {
     rule(p, "r4", mut v)
     v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         if !s.note.is_empty() { v.text_box("note", clip(s.note, fits(s.w - 40.0)), .Fill, .Fixed(18.0), if s.note_bad { t.del } else { t.text }); return }
-        let hints = [("↑↓", "select"), ("[ ]", "repository"), ("1 2 3", "list"), ("/", "filter"), ("s", "closed"), ("c", "comment"), ("m", "merge"), ("a", "approve"), ("x", "close"), ("d", "diff or log"), ("f", "run again"), ("o", "open on GitHub"), ("q", "quit")]
+        let hints: Vec<(str, str)> = if s.launch.is_open() { [("↑↓", "move"), ("Enter", if s.launch.stage == .Form { "change or run" } else { "pick" }), ("Esc", "back")] } else { [("↑↓", "select"), ("[ ]", "repository"), ("1 2 3", "list"), ("/", "filter"), ("s", "closed"), ("c", "comment"), ("m", "merge"), ("a", "approve"), ("x", "close"), ("d", "diff or log"), ("f", "run again"), ("n", "new issue or run"), ("o", "open on GitHub"), ("q", "quit")] }
         let used: f32 = PAD * 2.0
         for i in 0..hints.len() {
             used += (letters(hints[i].0) + hints[i].1.len()).to_f32() * 6.6 + 24.0

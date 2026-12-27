@@ -75,6 +75,24 @@ pub struct Detail {
     pub talk: Vec<Remark>
 }
 
+/// What a branch can be asked to run by hand, and what the form for it offers.
+pub struct Flows {
+    /// The default branch.
+    pub branch: str
+    /// The hundred branches committed to last.
+    pub branches: Vec<str>
+    /// The deployment environments.
+    pub places: Vec<str>
+    pub list: Vec<Flow>
+}
+
+/// `Flows` as GitHub sends it, with the text of every workflow file.
+@derive(std.Json)
+struct FlowFiles { branch: str, branches: Vec<str>, places: Vec<str>, files: Vec<FlowFile> }
+
+@derive(std.Json)
+struct FlowFile { name: str, text: str }
+
 /// Something that changes GitHub.
 @derive(Eq)
 pub enum Act {
@@ -97,6 +115,10 @@ pub enum Job {
     Text { item: Item }
     Do { item: Item, act: Act }
     Create { repo: str, title: str }
+    /// What can be run by hand on `branch`, or on the default one when it's empty.
+    Flows { repo: str, branch: str }
+    /// Runs the workflow `name`, in the file `file`. Each of `fields` is `name=value`.
+    Launch { repo: str, file: str, name: str, branch: str, fields: Vec<str> }
     Browse { url: str }
 }
 
@@ -108,6 +130,9 @@ pub enum Done {
     /// An action went through.
     Did { item: Item, act: Act }
     Made { said: str }
+    Flows { repo: str, branch: str, flows: Flows }
+    /// A workflow was started. `run` is zero when GitHub didn't say which run that is.
+    Launched { run: u64, said: str }
     Quiet
     Failed { why: str }
 }
@@ -125,6 +150,8 @@ pub fn Job.key(j: Job) -> str {
         .Text { item } => "text ${item.repo} ${item.num}"
         .Do { item, .. } => "do ${item.repo} ${item.num}"
         .Create { repo, .. } => "create $repo"
+        .Flows { repo, branch } => "flows $repo $branch"
+        .Launch { repo, .. } => "launch $repo"
         .Browse { url } => "browse $url"
     }
 }
@@ -159,15 +186,30 @@ const ISSUE_J: str = r#".data.repository.issue | {body: (.body // ""), sha: "", 
 const JOBS_J: str = r#"def took: if .started_at == null or .completed_at == null then "" else ((.completed_at | ts) - (.started_at | ts)) | if . < 60 then "\(.)s" else "\(. / 60 | floor)m \(. % 60)s" end end;
 {body: "", sha: "", ready: "", mine: false, files: [], talk: [], parts: [.jobs[] | {state: ran, text: .name, note: (if .status == "completed" then took else word end)}, (select(ran == "bad" or ran == "run") | (.steps // [])[] | select(.status != "queued" and .conclusion != "skipped") | {state: ran, text: ("  " + .name), note: took})]}"#
 
+const FLOWS_Q: str = r#"query($o: String!, $r: String!, $at: String!) { repository(owner: $o, name: $r) { defaultBranchRef { name } refs(refPrefix: "refs/heads/", first: 100, orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) { nodes { name } } environments(first: 100) { nodes { name } } object(expression: $at) { ... on Tree { entries { name object { ... on Blob { text } } } } } } }"#
+const FLOWS_J: str = r#".data.repository | {branch: (.defaultBranchRef.name // ""), branches: [(.refs.nodes // [])[].name], places: [(.environments.nodes // [])[].name], files: [(.object.entries // [])[] | select(.name | test("[.]ya?ml$")) | {name, text: (.object.text // "")}]}"#
+
 priv fn graphql(query: str, jq: str, vars: Vec<str>) -> Vec<str> {
     let a: Vec<str> = ["api", "graphql", "-f", "query=$query", "--jq", "$DEFS$jq"]
     for x in vars { a.push(x.clone()) }
     a
 }
 
-priv fn owner_vars(x: Item) -> Vec<str> {
-    let owner = (try x.repo.split_once("/")).ok().map({ move p => p.before }) ?? ""
-    ["-f", "o=$owner", "-f", "r=${short(x.repo)}", "-F", "n=${x.num}"]
+priv fn owner_vars(x: Item) -> Vec<str> { ["-f", "o=${owner_of(x.repo)}", "-f", "r=${short(x.repo)}", "-F", "n=${x.num}"] }
+
+/// The arguments that start a workflow. The file's name goes last, after `--`, for the same reason.
+priv fn launch_args(repo: str, file: str, branch: str, fields: Vec<str>) -> Vec<str> {
+    let a: Vec<str> = ["workflow", "run", "--repo=$repo", "--ref=$branch"]
+    for x in fields { a.push("--raw-field=$x") }
+    a.push("--")
+    a.push(file.clone())
+    a
+}
+
+/// The run at the end of an address like `https://github.com/me/app/actions/runs/7`, or zero.
+pub fn run_in(said: str) -> u64 {
+    let end = (try said.trim().rsplit_once("/actions/runs/")).ok().map({ move p => p.after }) ?? return 0
+    (try std.num.parse_u64(end)).ok() ?? 0
 }
 
 /// The arguments that carry out `act`. Text goes in as `--flag=text`, so none of it can be taken
@@ -231,6 +273,8 @@ pub fn job_args(j: Job) -> Vec<str> {
         .Text { item } => if item.kind == "pr" { ["pr", "diff", "${item.num}", "--repo=${item.repo}"] } else { ["run", "view", "${item.num}", "--repo=${item.repo}", "--log-failed"] }
         .Do { item, act } => act_args(item, act)
         .Create { repo, title } => ["issue", "create", "--repo=$repo", "--title=$title", "--body="]
+        .Flows { repo, branch } => graphql(FLOWS_Q, FLOWS_J, ["-f", "o=${owner_of(repo)}", "-f", "r=${short(repo)}", "-f", "at=${if branch.is_empty() { "HEAD" } else { branch }}:.github/workflows"])
+        .Launch { repo, file, branch, fields, .. } => launch_args(repo, file, branch, fields)
         .Browse { .. } => []
     }
 }
@@ -263,6 +307,14 @@ pub fn answer(j: Job, out: str) -> Done fails { std.json.Bad } {
         .Text { item } => .Text { item: item.clone(), text: out.clone() }
         .Do { item, act } => .Did { item: item.clone(), act: act.clone() }
         .Create { repo, title } => .Made { said: "Opened “$title” in ${short(repo)}" }
+        .Flows { repo, branch } => {
+            let got = std.json.decode<FlowFiles>(out)?
+            let list: Vec<Flow> = []
+            for f in got.files { if flow_of(f.name, f.text) is .Some(x) { list.push(x.clone()) } }
+            list.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+            .Flows { repo: repo.clone(), branch: branch.clone(), flows: Flows { branch: got.branch.clone(), branches: got.branches.clone(), places: got.places.clone(), list } }
+        }
+        .Launch { name, branch, .. } => .Launched { run: run_in(out), said: "Started $name on $branch" }
         .Browse { .. } => .Quiet
     }
 }

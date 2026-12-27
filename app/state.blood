@@ -33,6 +33,12 @@ pub enum Msg {
     Refresh
     Browse
     Quit
+    Launch
+    /// A click on a row of the panel that starts a workflow.
+    Reach(u64)
+    Find(str)
+    Value(u64, str)
+    Shut
 }
 
 /// A one-letter action, which depends on what's selected.
@@ -88,6 +94,10 @@ pub struct App {
     pub fresh_at: i64 = 0
     /// Select this number when it turns up in a list. Zero for none.
     pub goal: u64 = 0
+    /// Ticks left to look for `goal` at, when it's a run just started that GitHub doesn't list yet.
+    pub tries: u64 = 0
+    /// The form that starts a workflow, in the side panel's place.
+    pub launch: Launch = Launch {}
     /// Look again at the next tick: GitHub's search lags a few seconds behind a change.
     pub again: bool = false
 }
@@ -210,7 +220,7 @@ pub fn App.keep_in_range(mut s: App) {
     let p = Plan.of(s)
     s.scroll = within(s.scroll, s.rows.len(), ROW_H, p.list_h)
     s.scroll_nav = within(s.scroll_nav, s.navs.len() + 1, NAV_H, p.body_h)
-    s.scroll_side = within(s.scroll_side, s.lines.len(), LINE_H, p.lines_h)
+    s.scroll_side = if s.launch.is_open() { std.f32.max(0.0, std.f32.min(s.scroll_side, s.launch_tall() - p.launch_h)) } else { within(s.scroll_side, s.lines.len(), LINE_H, p.lines_h) }
 }
 
 /// Lays the side panel's text out again for its width.
@@ -270,6 +280,8 @@ fn App.pick(mut s: App, move x: Item, wait: u64) {
     let same = if s.picked is .Some(k) { k.is(x) } else { false }
     s.picked = .Some(move x)
     s.asking = .None
+    s.launch = Launch {}
+    s.goal = 0
     if same { return }
     s.detail = .None
     s.text = .None
@@ -285,6 +297,7 @@ fn App.unpick(mut s: App) {
     s.text = .None
     s.page = false
     s.asking = .None
+    s.launch = Launch {}
     s.settle = 0
     s.lines.clear()
 }
@@ -388,7 +401,7 @@ pub fn App.take(mut s: App, move a: Answer) {
             }
             s.lists.insert(key, move items)
             s.arrange()
-            if s.goal > 0 && s.rows.find_index({ r => r.num == s.goal }) is .Some(i) { s.goal = 0; let x = s.rows[i].clone(); s.pick(move x, 1) }
+            if s.goal > 0 && !s.launch.is_open() && s.rows.find_index({ r => r.num == s.goal }) is .Some(i) { let x = s.rows[i].clone(); s.pick(move x, 1) }
         }
         .Look { item, detail } => {
             if s.picked is .Some(k) && k.is(item) {
@@ -418,6 +431,14 @@ pub fn App.take(mut s: App, move a: Answer) {
             s.arrange()
         }
         .Made { said } => { s.say(said, false); s.title = ""; s.again = true }
+        .Flows { repo, branch, flows } => s.launch_take(repo, branch, move flows)
+        .Launched { run, said } => {
+            if s.launch.is_open() { s.launch_shut() }
+            s.say(said, false)
+            s.goal = run
+            s.tries = 6
+            s.again = true
+        }
         .Failed { why } => {
             s.errors.insert(key.clone(), why.clone())
             s.say(why, true)
@@ -433,6 +454,7 @@ pub fn App.tick(mut s: App, now: i64) {
     let busy = false
     if s.tab == .Runs { for x in s.rows { if x.state == "run" { busy = true } } }
     let due: i64 = if busy { 15 } else { 90 }
+    if s.goal > 0 && s.tries > 0 { s.tries -= 1; s.again = true }
     if s.again || now - s.fresh_at >= due { s.again = false; s.refresh() }
 }
 
@@ -478,12 +500,14 @@ pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if t == .Comment && !s.can_comment() { return }
             if t == .Title && (s.scope.is_empty() || s.tab != .Issues) { s.say("Pick a repository first, then add an issue to it", false); return }
             s.typing = t
+            if t == .None { s.launch_focus(mut cmds) }
             if t != .None { cmds.focus(typing_id(t)) }
         }
         .Filter(t) => { s.filter = move t; s.scroll = 0.0; s.arrange() }
         .Draft(t) => if s.picked is .Some(x) { s.drafts.insert(x.key(), move t) }
         .Title(t) => s.title = move t
         .Enter => {
+            if s.launch.is_open() && s.typing == .None { s.launch_press(); s.launch_focus(mut cmds); return }
             match s.typing {
                 .Comment => {
                     let .Some(x) = s.picked else { return }
@@ -494,6 +518,7 @@ pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 _ => {}
             }
             s.typing = .None
+            s.launch_focus(mut cmds)
         }
         // One step back at a time.
         .Escape => {
@@ -501,11 +526,24 @@ pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             else if s.typing == .Filter { s.typing = .None; s.filter = ""; s.arrange() }
             else if s.typing != .None { s.typing = .None }
             else if s.nav { s.nav = false }
+            else if s.launch.is_open() { s.launch_back() }
             else if s.picked is .Some(_) { s.unpick(); s.keep_in_range() }
             else if !s.filter.is_empty() { s.filter = ""; s.arrange() }
+            s.launch_focus(mut cmds)
         }
         .Pick(i) => if i < s.rows.len() { s.typing = .None; s.note = ""; let x = s.rows[i].clone(); s.pick(move x, 1) }
-        .Move(by) => s.step(by)
+        .Move(by) => if s.launch.is_open() && s.typing == .None { s.launch_step(by); s.launch_focus(mut cmds) } else { s.step(by) }
+        .Launch => { s.launch_open(); s.launch_focus(mut cmds) }
+        .Reach(i) => {
+            s.typing = .None
+            s.launch.at = i
+            // A box to type in only wants the keyboard.
+            if s.launch.typed() is .None { s.launch_press() }
+            s.launch_focus(mut cmds)
+        }
+        .Find(t) => s.launch_find(t)
+        .Value(i, t) => s.launch_set(i, move t)
+        .Shut => s.launch_shut()
         .Scroll(dy) => { s.scroll += dy; s.keep_in_range() }
         .ScrollNav(dy) => { s.scroll_nav += dy; s.keep_in_range() }
         .ScrollSide(dy) => { s.scroll_side += dy; s.keep_in_range() }

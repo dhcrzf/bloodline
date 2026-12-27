@@ -1,0 +1,206 @@
+namespace bloodline
+
+fn ship() -> Flow {
+    Flow { file: "ship.yml", name: "Ship", inputs: [Input { name: "tag", about: "Release tag", needed: true }, Input { name: "dry_run", kind: .Flag, value: "true" }, Input { name: "level", kind: .Choice, value: "info", options: ["info", "debug"] }, Input { name: "where", kind: .Place }] }
+}
+
+fn flows(list: Vec<Flow>) -> Flows { Flows { branch: "main", branches: ["main", "fix"], places: ["production"], list: list.clone() } }
+
+/// An app showing the runs of one repository.
+fn at_runs() -> App {
+    let s = opened([])
+    s.scope = "me/app"
+    s.tab = .Runs
+    s.outbox.clear()
+    s
+}
+
+fn flows_came(mut s: App, branch: str, list: Vec<Flow>) {
+    s.take(Answer { key: "flows me/app $branch", done: .Flows { repo: "me/app", branch: branch.clone(), flows: flows(list) } })
+}
+
+fn typing(mut w: ui.Scene<Msg>, mut s: App, text: str) { send(mut w, mut s, .Commit { text: text.clone() }) }
+
+test "a workflow is found, filled in and started from the keyboard" {
+    let s = at_runs()
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    press(mut w, mut s, .Char { ch: 'n' })
+    assert s.launch.stage == .Flow && s.outbox.len() == 1 && s.outbox[0].key() == "flows me/app "
+    s.outbox.clear()
+    flows_came(mut s, "", [Flow { file: "docs.yml", name: "Docs", inputs: [] }, ship()])
+    show_frame(mut w, s)
+    // Letters that are shortcuts elsewhere filter the list.
+    typing(mut w, mut s, "ship")
+    assert [c.id.clone() for c in s.choices()] == ["ship.yml"]
+    press(mut w, mut s, .Enter)
+    assert s.launch.stage == .Form && s.launch.branch == "main" && s.launch.typed() == .Some(0)
+    // It won't start without what the workflow requires.
+    for _ in 0..4 { press(mut w, mut s, .Tab) }
+    press(mut w, mut s, .Enter)
+    assert s.note_bad && s.note == "Ship needs tag" && s.launch.at == 1 && s.outbox.len() == 0
+    typing(mut w, mut s, "v1 -f x")
+    assert s.launch.values[0] == "v1 -f x"
+    press(mut w, mut s, .Enter)
+    press(mut w, mut s, .Space)
+    assert s.launch.values[1] == "false"
+    press(mut w, mut s, .Tab)
+    press(mut w, mut s, .Enter)
+    assert s.launch.stage == .Choice { ix: 2 }
+    press(mut w, mut s, .Down)
+    press(mut w, mut s, .Enter)
+    assert s.launch.stage == .Form && s.launch.at == 3 && s.launch.values[2] == "debug"
+    press(mut w, mut s, .Tab)
+    press(mut w, mut s, .Tab)
+    // The first Enter only asks, and stepping back takes the question away.
+    press(mut w, mut s, .Enter)
+    assert s.launch.sure && s.outbox.len() == 0
+    press(mut w, mut s, .Escape)
+    assert !s.launch.sure && s.launch.stage == .Form
+    press(mut w, mut s, .Enter)
+    press(mut w, mut s, .Enter)
+    assert sent(mut s) == ["workflow run --repo=me/app --ref=main --raw-field=tag=v1 -f x --raw-field=dry_run=false --raw-field=level=debug -- ship.yml"]
+    // Pressing on while it's being sent doesn't start it twice.
+    press(mut w, mut s, .Enter)
+    press(mut w, mut s, .Enter)
+    assert s.outbox.len() == 0
+    s.take(Answer { key: "launch me/app", done: .Failed { why: "no network" } })
+    assert s.note_bad && s.launch.values[0] == "v1 -f x"
+}
+
+test "the new run is selected once GitHub lists it" {
+    let s = at_runs()
+    s.launch_open()
+    flows_came(mut s, "", [ship()])
+    s.take(Answer { key: "launch me/app", done: .Launched { run: 99, said: "Started Ship on main" } })
+    assert !s.launch.is_open() && s.note == "Started Ship on main"
+    s.pending.clear()
+    s.outbox.clear()
+    s.tick(1000005)
+    assert s.outbox.find_index({ j => j.key() == "runs me/app" }) is .Some(_)
+    s.take(Answer { key: "runs me/app", done: .List { key: "runs me/app", items: [] } })
+    assert s.goal == 99 && s.picked is .None
+    s.take(Answer { key: "runs me/app", done: .List { key: "runs me/app", items: [Item { kind: "run", num: 99, state: "run", ..pull() }] } })
+    assert s.goal == 0 && s.picked is .Some(x) && x.num == 99
+    // It stops looking after a while.
+    s.unpick()
+    s.goal = 5
+    s.tries = 2
+    for i in 0..4 { s.pending.clear(); s.outbox.clear(); s.tick(1000010 + i.to_i64()) }
+    assert s.outbox.len() == 0
+}
+
+test "another branch is asked what it can run, and keeps what was typed" {
+    let s = at_runs()
+    s.launch_open()
+    flows_came(mut s, "", [ship()])
+    s.launch_press()
+    s.launch_set(0, "v1")
+    s.launch.at = 0
+    s.launch_press()
+    assert s.launch.stage == .Branch && s.launch.at == 0
+    s.launch_find("fi")
+    assert [c.id.clone() for c in s.choices()] == ["fix", "fi"]
+    s.outbox.clear()
+    s.launch_press()
+    assert s.launch.branch == "fix" && s.outbox[0].key() == "flows me/app fix"
+    // Until it answers, what's on screen is the old branch's.
+    s.launch.at = 5
+    s.launch_press()
+    s.launch_press()
+    assert !s.launch.sure && s.outbox.len() == 1
+    // A late answer about the branch before changes nothing.
+    flows_came(mut s, "", [])
+    assert !s.launch.ready
+    flows_came(mut s, "fix", [Flow { inputs: [Input { name: "extra" }, Input { name: "tag" }], ..ship() }])
+    assert s.launch.ready && s.launch.values == ["", "v1"] && s.launch.at == 3
+    // One without the workflow goes back to the branches.
+    s.launch.at = 0
+    s.launch_press()
+    s.launch_find("v9")
+    s.launch_press()
+    flows_came(mut s, "v9", [])
+    assert s.note == "ship.yml can't be started on v9" && s.launch.stage == .Branch && s.launch.values == ["", "v1"]
+}
+
+test "only repositories this account can write to run workflows" {
+    let s = at_runs()
+    s.scope = "big/project"
+    s.launch_open()
+    assert !s.launch.is_open() && s.note_bad
+    s.scope = ""
+    s.launch_open()
+    assert s.launch.stage == .Repo && [c.id.clone() for c in s.choices()] == ["me/app", "org/site"]
+    s.launch_press()
+    assert s.launch.repo == "me/app" && s.launch.stage == .Flow
+    // With a run selected, it's that repository, starting at that workflow.
+    s.launch_shut()
+    s.picked = .Some(Item { kind: "run", base: "Ship", ..pull() })
+    s.launch_open()
+    flows_came(mut s, "", [Flow { file: "docs.yml", name: "Docs", inputs: [] }, ship()])
+    assert s.launch.at == 1
+}
+
+test "an input that was emptied is sent empty, and one that never had a value isn't sent" {
+    let l = Launch { flow: .Some(Flow { file: "a.yml", name: "A", inputs: [Input { name: "a", value: "x" }, Input { name: "b" }, Input { name: "c", value: "=y" }] }), values: ["", "", "=y"] }
+    assert l.fields() == ["a=", "c==y"]
+    assert run_in("https://github.com/me/app/actions/runs/123\n") == 123 && run_in("") == 0 && run_in("done") == 0
+}
+
+test "the form draws at every size, with the keyboard's row in view" {
+    let s = at_runs()
+    s.launch_open()
+    let long = "Which of the many things that could be said here matter to whoever is starting this, at length, so that it takes more rows than there are to give it, and then some more on top of that to be certain"
+    flows_came(mut s, "", [Flow { inputs: [Input { name: "input $i", about: long.clone() } for i in 0..20u64], ..ship() }])
+    for size in [(480.0f32, 420.0f32), (900.0, 700.0), (1440.0, 900.0), (3000.0, 1600.0)] {
+        s.w = size.0
+        s.h = size.1
+        s.stage(.Flow, 0)
+        s.launch_press()
+        let w = ui.Scene.open<Msg>(4096, s.w, s.h)
+        show_frame(mut w, s)
+        for _ in 0..30 { press(mut w, mut s, .Tab) }
+        assert s.launch.at == 21 && s.scroll_side == std.f32.max(0.0, s.launch_tall() - Plan.of(s).launch_h)
+        for _ in 0..30 { press(mut w, mut s, .Up) }
+        assert s.launch.at == 0 && s.scroll_side == 0.0
+        w.close()
+    }
+}
+
+fn click(mut w: ui.Scene<Msg>, mut s: App, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    send(mut w, mut s, .Move { x, y })
+    send(mut w, mut s, .Down { x, y })
+    send(mut w, mut s, .Up { x, y })
+}
+
+test "a workflow is filled in and started with the mouse" {
+    let s = at_runs()
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    let body = ui.key("root").child("body")
+    let text = body.child("launch").child("text")
+    click(mut w, mut s, body.child("list").child("tools").child("find").child("launch"))
+    s.outbox.clear()
+    flows_came(mut s, "", [Flow { file: "docs.yml", name: "Docs", inputs: [] }, ship()])
+    show_frame(mut w, s)
+    click(mut w, mut s, text.child("rows").index(1))
+    assert s.launch.stage == .Form
+    let form = text.child("form")
+    click(mut w, mut s, form.index(2).child("ask").child("no"))
+    assert s.launch.values[1] == "false"
+    click(mut w, mut s, form.index(3).child("ask").child("open"))
+    click(mut w, mut s, text.child("rows").index(1))
+    assert s.launch.values[2] == "debug"
+    click(mut w, mut s, form.index(1).child("ask").child("open"))
+    typing(mut w, mut s, "v2")
+    assert s.launch.values[0] == "v2"
+    click(mut w, mut s, form.index(5).child("go").child("run"))
+    assert s.launch.sure && s.outbox.len() == 0
+    click(mut w, mut s, form.index(5).child("go").child("yes"))
+    assert sent(mut s) == ["workflow run --repo=me/app --ref=main --raw-field=tag=v2 --raw-field=dry_run=false --raw-field=level=debug -- ship.yml"]
+}

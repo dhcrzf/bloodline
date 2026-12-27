@@ -1,0 +1,33 @@
+namespace bloodline
+
+test "only workflows that can be started by hand are listed" {
+    assert flow_of("a.yml", "on: push\n") is .None
+    assert flow_of("a.yml", "on: [push, pull_request]\njobs:\n  workflow_dispatch:\n") is .None
+    assert flow_of("a.yml", "on:\n  push:\n    branches: [workflow_dispatch]\n") is .None
+    assert flow_of("a.yml", "# on:\n#   workflow_dispatch:\non: push\n") is .None
+    assert flow_of("a.yml", "") is .None
+    for on in ["on: workflow_dispatch", "on: [push, workflow_dispatch]", "on: [\n  push,\n  workflow_dispatch\n]", "on:\n  - push\n  - workflow_dispatch", "on:\n- workflow_dispatch", "\"on\":\n  push:\n  workflow_dispatch: # by hand", "'on':\n  workflow_dispatch: {}", "on: { workflow_dispatch: , push: }", "true:\n  workflow_dispatch: null"] {
+        let got = flow_of("a.yml", "name: 'Ship it' # now\n$on\n\njobs:\n  a:\n    steps: []\n")
+        assert got is .Some(f) && f.name == "Ship it" && f.inputs.len() == 0
+    }
+    assert flow_of("a.yml", "on: workflow_dispatch\n") is .Some(f) && f.name == "a.yml"
+}
+
+test "a workflow's inputs keep their type, default, options and order" {
+    let text = "name: Release\non:\n  schedule:\n    - cron: \"0 10 * * 1\"\n      timezone: UTC\n  workflow_dispatch:\n    inputs:\n      tag:\n        description: Release tag, don't reuse one # really\n        required: true\n        type: string\n\n      dry_run:\n        description: >-\n          List what would go,\n          without deleting\n        type: boolean\n        default: true\n      level:\n        type: choice\n        options:\n        - info\n        - \"debug: all\"\n      size:\n        type: choice\n        default: 'big'\n        options: [small, 'big', \"it's\"]\n      count:\n        type: number\n        default: 4\n      where:\n        type: environment\n      'odd name': {description: \"a, b\", default: \"#1\"}\n      plain:\n  push:\n    tags:\n      - v*\njobs:\n  x:\n"
+    let .Some(f) = flow_of("release.yml", text) else { assert false; return }
+    assert [i.name.clone() for i in f.inputs] == ["tag", "dry_run", "level", "size", "count", "where", "odd name", "plain"]
+    assert [i.kind for i in f.inputs] == [Kind.Text, .Flag, .Choice, .Choice, .Number, .Place, .Text, .Text]
+    assert [i.value.clone() for i in f.inputs] == ["", "true", "info", "big", "4", "", "#1", ""]
+    assert f.inputs[0].needed && f.inputs[0].about == "Release tag, don't reuse one"
+    assert !f.inputs[1].needed && f.inputs[1].about == "List what would go, without deleting"
+    assert f.inputs[2].options == ["info", "debug: all"] && f.inputs[3].options == ["small", "big", "it's"]
+    assert f.inputs[6].about == "a, b"
+}
+
+test "a broken file is read as far as it goes" {
+    assert flow_of("a.yml", "on:\n  workflow_dispatch:\n    inputs:\n        deep:\n      shallow:\n  ???\n      - x\n\t\tz\n") is .Some(_)
+    assert flow_of("a.yml", "on: [workflow_dispatch, \"") is .Some(_)
+    assert flow_of("a.yml", "on: {{{{\n") is .None
+    assert flow_of("a.yml", "on\n:\n-\n") is .None
+}

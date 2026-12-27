@@ -1,0 +1,302 @@
+/// Starting a workflow by hand: pick the repository and the workflow, fill in what it asks for, and
+/// say yes. It takes the side panel's place, and every step works from the keyboard.
+namespace bloodline
+
+/// What the panel shows: nothing, a list to pick from, or the form.
+@derive(Copy, Eq, Show)
+pub enum Stage { Shut, Repo, Flow, Branch, Choice { ix: u64 }, Form }
+
+pub struct Launch {
+    pub repo: str = ""
+    /// Start the list at the workflow with this name.
+    pub want: str = ""
+    pub stage: Stage = .Shut
+    /// The branch or tag to run on, empty until the default one is known.
+    pub branch: str = ""
+    /// What `branch` can run. The branches in it are the repository's.
+    pub flows: Flows = Flows { branch: "", branches: [], places: [], list: [] }
+    /// `flows` is `branch`'s, not still that of the one before.
+    pub ready: bool = false
+    pub flow: Option<Flow> = .None
+    /// What to send for each of the workflow's inputs.
+    pub values: Vec<str> = []
+    /// The row with the keyboard. In the form that's the branch, then the inputs, then the button.
+    pub at: u64 = 0
+    pub find: str = ""
+    /// Asked to start: the button has become a question.
+    pub sure: bool = false
+}
+
+/// A row to pick. `id` is what picking it means.
+@derive(Eq)
+pub struct Choice { pub id: str, pub text: str, pub note: str = "" }
+
+/// What to send, as `name=value`.
+pub fn Launch.fields(l: Launch) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = l.flow else { return out }
+    for i in 0..f.inputs.len() {
+        // Left out, an input gets its default, so one that was emptied has to be sent empty.
+        if !l.values[i].is_empty() || !f.inputs[i].value.is_empty() { out.push("${f.inputs[i].name}=${l.values[i]}") }
+    }
+    out
+}
+
+/// What input `i` picks from, empty when it's typed.
+pub fn Launch.options(l: Launch, i: u64) -> Vec<str> {
+    let .Some(f) = l.flow else { return [] }
+    if f.inputs[i].kind == .Place { l.flows.places.clone() } else { f.inputs[i].options.clone() }
+}
+
+pub fn Launch.is_flag(l: Launch, i: u64) -> bool { if l.flow is .Some(f) { f.inputs[i].kind == .Flag } else { false } }
+
+/// How many inputs the form has.
+pub fn Launch.asks(l: Launch) -> u64 { if l.flow is .Some(f) { f.inputs.len() } else { 0 } }
+
+/// The input the keyboard is on, when it's one to type in.
+pub fn Launch.typed(l: Launch) -> Option<u64> {
+    if l.stage != .Form || l.at == 0 || l.at > l.asks() { return .None }
+    if l.is_flag(l.at - 1) || l.options(l.at - 1).len() > 0 { .None } else { .Some(l.at - 1) }
+}
+
+/// Whether the keyboard is on a yes or no.
+pub fn Launch.on_flag(l: Launch) -> bool { l.stage == .Form && l.at > 0 && l.at <= l.asks() && l.is_flag(l.at - 1) }
+
+/// Takes up a workflow. Inputs that were already filled in and are still asked for keep their text.
+fn Launch.adopt(mut l: Launch, f: Flow) {
+    let values: Vec<str> = []
+    for x in f.inputs {
+        let value = x.value.clone()
+        if l.flow is .Some(old) && old.file == f.file { for i in 0..old.inputs.len() { if old.inputs[i].name == x.name && old.inputs[i].kind == x.kind && l.values[i] != old.inputs[i].value && (x.options.len() == 0 || x.options.contains(l.values[i])) { value = l.values[i].clone() } } }
+        values.push(value)
+    }
+    l.values = move values
+    l.flow = .Some(f.clone())
+}
+
+/// The repository a new run would be in: the one shown, or the selected run's.
+fn App.launch_repo(s: App) -> str {
+    if !s.scope.is_empty() { return s.scope.clone() }
+    if s.picked is .Some(x) { x.repo.clone() } else { "" }
+}
+
+/// Whether the panel is there.
+pub fn Launch.is_open(l: Launch) -> bool { l.stage != .Shut }
+
+/// What the panel's list offers, less what the filter leaves out.
+pub fn App.choices(s: App) -> Vec<Choice> {
+    let l = s.launch
+    let all: Vec<Choice> = []
+    match l.stage {
+        .Repo => for r in s.repos { if r.write { all.push(Choice { id: r.name.clone(), text: r.name.clone() }) } }
+        .Flow => for f in l.flows.list { all.push(Choice { id: f.file.clone(), text: f.name.clone(), note: if f.name == f.file { "" } else { f.file.clone() } }) }
+        .Branch => for b in l.flows.branches { all.push(Choice { id: b.clone(), text: b.clone(), note: if b == l.flows.branch { "default" } else { "" } }) }
+        .Choice { ix } => {
+            if l.flow is .Some(f) && f.inputs[ix].kind == .Place && !f.inputs[ix].needed { all.push(Choice { id: "", text: "None" }) }
+            for o in l.options(ix) { all.push(Choice { id: o.clone(), text: o.clone() }) }
+        }
+        .Form | .Shut => {}
+    }
+    let needle = l.find.trim().lower()
+    let out = [c.clone() for c in all if needle.is_empty() || c.text.lower().contains(needle) || c.note.lower().contains(needle)]
+    // Tags, and branches past the first hundred, are reached by name.
+    let name = l.find.trim()
+    if l.stage == .Branch && !name.is_empty() && !l.flows.branches.contains(name) { out.push(Choice { id: name, text: "Use “${l.find.trim()}”" }) }
+    out
+}
+
+/// How many rows the keyboard can be on.
+fn App.launch_rows(s: App) -> u64 {
+    if s.launch.stage == .Form { s.launch.asks() + 2 } else { s.choices().len() }
+}
+
+/// Shows one of the panel's steps, with the keyboard on `at`.
+fn App.stage(mut s: App, stage: Stage, at: u64) {
+    s.launch.stage = stage
+    s.launch.at = at
+    s.launch.find = ""
+    s.launch.sure = false
+    s.scroll_side = 0.0
+    s.launch_reveal()
+}
+
+/// The list row that means `id`, or the first.
+fn App.row_of(s: App, id: str) -> u64 { s.choices().find_index({ c => c.id == id }) ?? 0 }
+
+/// Puts the keyboard where the panel wants it: in the filter, in an input, or nowhere.
+pub fn App.launch_focus(s: App, mut cmds: ui.Cmds<Msg>) {
+    let l = s.launch
+    if !l.is_open() || s.typing != .None { return }
+    let panel = ui.key("root").child("body").child("launch")
+    if l.stage != .Form { cmds.focus(panel.child("head").child("find").child("choose")); return }
+    cmds.focus(if l.typed() is .Some(i) { panel.child("text").child("form").index(i + 1).child("ask").child("value") } else { ui.Id.none() })
+}
+
+/// Scrolls the panel so the row with the keyboard is in view.
+fn App.launch_reveal(mut s: App) {
+    let l = s.launch.clone()
+    let p = Plan.of(s)
+    let top: f32 = 0.0
+    let tall = NAV_H
+    if l.stage == .Form {
+        for i in 0..l.at { top += form_h(l, i, p.side_chars()) }
+        tall = form_h(l, l.at, p.side_chars())
+    } else { top = l.at.to_f32() * NAV_H }
+    if top < s.scroll_side { s.scroll_side = top } else if top + tall > s.scroll_side + p.launch_h { s.scroll_side = top + tall - p.launch_h }
+    s.keep_in_range()
+}
+
+/// How tall everything in the panel is.
+pub fn App.launch_tall(s: App) -> f32 {
+    let l = s.launch
+    if l.stage != .Form { return s.choices().len().to_f32() * NAV_H }
+    let chars = Plan.of(s).side_chars()
+    let h: f32 = 0.0
+    for i in 0..l.asks() + 2 { h += form_h(l, i, chars) }
+    h
+}
+
+/// Asks what `branch` can run.
+fn App.ask_flows(mut s: App) {
+    let job = Job.Flows { repo: s.launch.repo.clone(), branch: s.launch.branch.clone() }
+    let _ = s.errors.remove(job.key())
+    s.send(move job)
+}
+
+pub fn App.launch_open(mut s: App) {
+    let repo = s.launch_repo()
+    let want = if s.picked is .Some(x) && x.kind == "run" { x.base.clone() } else { "" }
+    if !repo.is_empty() && !(s.repo(repo) is .Some(r) && r.write) { s.say(if s.repos.len() == 0 { "Still asking GitHub for your repositories" } else { "This account can't run workflows in $repo" }, s.repos.len() > 0); return }
+    s.unpick()
+    s.note = ""
+    s.typing = .None
+    s.launch = Launch { want }
+    if repo.is_empty() { s.stage(.Repo, 0) } else { s.launch_in(repo) }
+}
+
+/// Goes on to the workflows of `repo`.
+fn App.launch_in(mut s: App, repo: str) {
+    s.launch.repo = repo.clone()
+    s.stage(.Flow, 0)
+    s.ask_flows()
+}
+
+pub fn App.launch_shut(mut s: App) {
+    s.launch = Launch {}
+    s.scroll_side = 0.0
+    s.keep_in_range()
+}
+
+/// One step back: out of the question, out of a filter, back to the form or the workflows, and out.
+fn App.launch_back(mut s: App) {
+    let l = s.launch.clone()
+    if l.sure { s.launch.sure = false; return }
+    if !l.find.is_empty() { s.launch_find(""); return }
+    match l.stage {
+        .Branch => s.stage(.Form, 0)
+        .Choice { ix } => s.stage(.Form, ix + 1)
+        .Form => { let file = if l.flow is .Some(f) { f.file.clone() } else { "" }; s.stage(.Flow, 0); let at = s.row_of(file); s.stage(.Flow, at) }
+        _ => s.launch_shut()
+    }
+}
+
+fn App.launch_find(mut s: App, text: str) {
+    s.launch.find = text.clone()
+    s.launch.at = 0
+    s.scroll_side = 0.0
+    s.keep_in_range()
+}
+
+fn App.launch_step(mut s: App, by: i64) {
+    let rows = s.launch_rows().to_i64()
+    if rows == 0 { return }
+    s.launch.at = std.num.clamp(s.launch.at.to_i64() + by, 0, rows - 1).to_u64()
+    s.launch.sure = false
+    s.launch_reveal()
+}
+
+fn App.launch_set(mut s: App, i: u64, move value: str) {
+    if i < s.launch.values.len() { s.launch.values[i] = move value; s.launch.sure = false }
+}
+
+/// Enter, or a click on row `at`.
+fn App.launch_press(mut s: App) {
+    let l = s.launch.clone()
+    if l.stage != .Form {
+        let .Some(c) = s.choices().get_cloned(l.at) else { return }
+        match l.stage {
+            .Repo => s.launch_in(c.id)
+            .Flow => {
+                let .Some(i) = l.flows.list.find_index({ f => f.file == c.id }) else { return }
+                s.launch.adopt(l.flows.list[i])
+                s.stage(.Form, 1)
+            }
+            .Branch => {
+                let changed = c.id != l.branch
+                s.launch.branch = c.id.clone()
+                s.stage(.Form, 0)
+                if changed { s.launch.ready = false; s.ask_flows() }
+            }
+            .Choice { ix } => { s.launch_set(ix, c.id.clone()); s.stage(.Form, ix + 1) }
+            .Form | .Shut => {}
+        }
+        return
+    }
+    if l.at == 0 { s.stage(.Branch, 0); let at = s.row_of(l.branch); s.stage(.Branch, at); return }
+    if l.at > l.asks() { s.launch_go(); return }
+    let i = l.at - 1
+    if l.is_flag(i) { s.launch_set(i, if l.values[i] == "true" { "false" } else { "true" }) }
+    else if l.options(i).len() > 0 { s.stage(.Choice { ix: i }, 0); let at = s.row_of(l.values[i]); s.stage(.Choice { ix: i }, at) }
+    else { s.launch_step(1) }
+}
+
+/// The button: asks the first time, and starts the run the second.
+fn App.launch_go(mut s: App) {
+    let l = s.launch.clone()
+    let .Some(f) = l.flow else { return }
+    if !l.ready {
+        s.say("Still reading ${f.file} on ${l.branch}", false)
+        s.ask_flows()
+        return
+    }
+    for i in 0..f.inputs.len() {
+        if f.inputs[i].needed && f.inputs[i].kind != .Flag && l.values[i].trim().is_empty() {
+            s.stage(.Form, i + 1)
+            s.say("${f.name} needs ${f.inputs[i].name}", true)
+            return
+        }
+    }
+    if !l.sure { s.note = ""; s.launch.sure = true; return }
+    s.launch.sure = false
+    s.say("Working on it…", false)
+    s.send(.Launch { repo: l.repo.clone(), file: f.file.clone(), name: f.name.clone(), branch: l.branch.clone(), fields: l.fields() })
+}
+
+/// The workflows of a branch are here.
+fn App.launch_take(mut s: App, repo: str, branch: str, move flows: Flows) {
+    let l = s.launch.clone()
+    // Someone who has moved on doesn't want these.
+    if !l.is_open() || l.repo != repo || l.branch != branch { return }
+    let found: Option<Flow> = .None
+    if l.flow is .Some(f) { for x in flows.list { if x.file == f.file { found = .Some(x.clone()) } } }
+    s.note = ""
+    if l.flow is .Some(f) && found is .None {
+        // Another branch may still have it, so what was filled in stays.
+        s.stage(.Branch, 0)
+        s.say("${f.file} can't be started on $branch", true)
+        return
+    }
+    let first = l.stage == .Flow && l.flow is .None
+    if l.branch.is_empty() { s.launch.branch = flows.branch.clone() }
+    s.launch.flows = move flows
+    s.launch.ready = true
+    s.launch.sure = false
+    if found is .Some(f) {
+        s.launch.adopt(f)
+        // The input being picked for may have gone or changed.
+        if l.stage is .Choice { .. } { s.stage(.Form, 0) }
+        if s.launch.stage == .Form { s.launch.at = std.num.min(s.launch.at, s.launch.asks() + 1) }
+    }
+    if first && l.find.is_empty() { s.launch.at = s.choices().find_index({ c => c.text == l.want }) ?? 0 }
+    s.launch_reveal()
+}
