@@ -3,6 +3,8 @@
 namespace bloodline
 
 const HEAD_H: f32 = 48.0
+/// Points of the header logo per unit of `share/bloodline.svg`.
+const LOGO_SCALE: f32 = 0.46
 const FOOT_H: f32 = 30.0
 const TOOLS_H: f32 = 84.0
 const REPLY_H: f32 = 48.0
@@ -174,18 +176,38 @@ fn mark(p: Palette, key: str, state: str, mut v: ui.View<Msg>) {
     }
 }
 
+/// A point of `share/bloodline.svg`, scaled so the drawing inside its tile fills the header's logo.
+fn logo_pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new((x - 11.0) * LOGO_SCALE + 1.0, (y - 10.0) * LOGO_SCALE) }
+
+/// The app icon without its tile, in the theme's colors: a pull request whose branch ends in a drop
+/// of blood. Keep it matching `share/bloodline.svg`, whose coordinates it uses.
+fn logo(p: Palette, mut v: ui.View<Msg>) {
+    v.canvas_static("logo", ui.Size { w: 22.0, h: 20.0 }) { mut c =>
+        let red = ui.canvas.StrokeStyle { width: 5.0 * LOGO_SCALE, ink: p.bad }
+        c.line(logo_pt(17.0, 16.0), logo_pt(34.0, 16.0), red)
+        c.cubic_bezier(logo_pt(34.0, 16.0), logo_pt(39.0, 16.0), logo_pt(43.0, 20.0), logo_pt(43.0, 25.0), red)
+        c.line(logo_pt(43.0, 25.0), logo_pt(43.0, 33.0), red)
+        // The drop: a disc, and shoulders running up into the branch.
+        let edge = ui.canvas.StrokeStyle { width: 3.0 * LOGO_SCALE, ink: p.bad, caps: ui.CAP_ROUND }
+        c.tri_solid(logo_pt(43.0, 25.0), logo_pt(35.5, 37.5), logo_pt(50.5, 37.5), p.bad, 0)
+        c.line(logo_pt(43.0, 26.0), logo_pt(35.4, 38.3), edge)
+        c.line(logo_pt(43.0, 26.0), logo_pt(50.6, 38.3), edge)
+        dot(mut c, logo_pt(43.0, 43.0), 10.5 * LOGO_SCALE, p.bad)
+        c.line(logo_pt(17.0, 16.0), logo_pt(17.0, 47.5), ui.canvas.StrokeStyle { width: 5.0 * LOGO_SCALE, ink: p.text })
+        dot(mut c, logo_pt(17.0, 16.0), 6.0 * LOGO_SCALE, p.text)
+        dot(mut c, logo_pt(17.0, 47.5), 6.0 * LOGO_SCALE, p.text)
+    }
+}
+
+/// A filled circle: a stroke too short to see, with round ends.
+fn dot(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, r: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(at.x - 0.05, at.y), ui.canvas.Pt.new(at.x + 0.05, at.y), ui.canvas.StrokeStyle { width: r * 2.0, ink, caps: ui.CAP_ROUND })
+}
+
 fn header(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
     let p = s.pal
     v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        // A branch leaving the trunk and coming back.
-        v.canvas_static("logo", ui.Size { w: 22.0, h: 20.0 }) { mut c =>
-            let red = ui.canvas.StrokeStyle { width: 1.8, ink: p.bad, caps: ui.CAP_ROUND }
-            let gray = ui.canvas.StrokeStyle { width: 1.8, ink: p.dim, caps: ui.CAP_ROUND }
-            c.line(ui.canvas.Pt.new(5.0, 1.5), ui.canvas.Pt.new(5.0, 18.5), gray)
-            c.line(ui.canvas.Pt.new(5.0, 5.0), ui.canvas.Pt.new(15.0, 7.5), red)
-            c.line(ui.canvas.Pt.new(15.0, 7.5), ui.canvas.Pt.new(15.0, 12.5), red)
-            c.line(ui.canvas.Pt.new(15.0, 12.5), ui.canvas.Pt.new(5.0, 15.0), red)
-        }
+        logo(p, mut v)
         v.text("name", "bloodline", t.strong)
         if plan.nav_w == 0.0 { chip(p, "nav", "Repositories", s.nav, mut v, .Nav) }
         if s.w >= 560.0 { v.text("scope", if s.scope.is_empty() { "all repositories" } else { s.scope.clone() }, t.dim) }
