@@ -6,9 +6,10 @@ Your GitHub pull requests, issues and workflow runs in one window, for Linux. Wr
 - Pull requests with their checks, conflicts, files, diff and conversation: merge, approve, comment, close, reopen
 - Issues: read, comment, close, reopen, add
 - Workflow runs with their jobs and steps, and the log of what failed, opened at the first error: run again or cancel
+- Start a workflow by hand, on any branch or tag, with a form for the inputs it asks for
 - Colors from the current [Omarchy](https://omarchy.org) theme
 
-It runs the [GitHub CLI](https://cli.github.com), `gh`, for everything, so it uses that sign-in and never sees your token. Merging, approving, closing and cancelling ask first. A merge names the commit you were looking at, and GitHub refuses it if someone has pushed since.
+It runs the [GitHub CLI](https://cli.github.com), `gh`, for everything, so it uses that sign-in and never sees your token. Merging, approving, closing, cancelling and starting a workflow ask first. A merge names the commit you were looking at, and GitHub refuses it if someone has pushed since.
 
 ## Build
 
@@ -31,7 +32,7 @@ Needs Linux on x86-64, `gh` signed in (`gh auth login`), [Blood](https://github.
 | `c` | Comment. `Enter` sends it |
 | `m` `a` `x` | Merge, approve, close or reopen |
 | `f` | Run the failed jobs again |
-| `n` | New issue in the selected repository |
+| `n` | New issue in the selected repository, or, among the workflows, run one |
 | `o` | Open on GitHub |
 | `r` `q` | Refresh, quit |
 
@@ -39,7 +40,7 @@ It refreshes every 90 seconds, or every 15 while a listed workflow is running. L
 
 ## Code
 
-`app/gh.blood` holds the requests and commands, `state.blood` handles input, `text.blood` lays out Markdown, diffs and logs, and `view.blood` draws. Run the tests with `blood test app`.
+`app/gh.blood` holds the requests and commands, `state.blood` handles input, `launch.blood` is the form that starts a workflow, `flow.blood` reads what a workflow file asks for, `text.blood` lays out Markdown, diffs and logs, and `view.blood` draws. Run the tests with `blood test app`.
 
 ## License
 
