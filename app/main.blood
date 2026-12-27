@@ -48,6 +48,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let .Some(args) = parse_args(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
         let home = std.sys.Env.var("HOME") ?? ""
+        let dir = hidden_dir(home)
         let gh = args.gh.clone()
         let ask: std.sync.Channel<Job> = std.sync.Channel.unbounded()
         let out: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
@@ -58,7 +59,7 @@ pub fn main() -> u8 {
             let c = fork { worker(ask, out, gh) }
             let d = fork { worker(ask, out, gh) }
             let e = fork { worker(ask, out, gh) }
-            code = window(args, home, ask, out)
+            code = window(args, home, dir, ask, out)
             std.sync.Channel.close(ask)
             std.tasks.Task.join_ok(move a)
             std.tasks.Task.join_ok(move b)
@@ -82,7 +83,23 @@ fn read_theme(home: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-fn window(args: Args, home: str, ask: std.sync.Channel<Job>, out: std.sync.Channel<Answer>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+/// The hidden repositories' file, which is this app's own and safe to edit by hand.
+fn hidden_dir(home: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    "${if base.is_empty() { "$home/.config" } else { base }}/bloodline"
+}
+
+/// What the file in `dir` holds: nothing when there's no file yet, `None` when it can't be read.
+fn read_hidden(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    try { .Some(parse_hidden(std.sys.Fs.read_text("$dir/hidden")?)) }
+    catch { std.sys.IoError { kind, .. } => if kind == .NotFound { .Some([]) } else { .None }, std.Malformed { .. } => .None }
+}
+
+fn write_hidden(dir: str, names: Vec<str>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text("$dir/hidden", hidden_text(names))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn window(args: Args, home: str, dir: str, ask: std.sync.Channel<Job>, out: std.sync.Channel<Answer>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
     let s = App { pal: Palette.from_theme(""), w: args.w, h: args.h, scope: args.repo.clone(), tab: args.tab, goal: args.open }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -91,6 +108,10 @@ fn window(args: Args, home: str, ask: std.sync.Channel<Job>, out: std.sync.Chann
     r.set_fonts(move fonts)
     s.theme = read_theme(home)
     s.pal = Palette.from_theme(s.theme)
+    // A list that can't be read is left alone, not replaced by an empty one.
+    let kept = read_hidden(dir)
+    let readable = kept is .Some(_)
+    if move kept is .Some(names) { s.hidden = move names } else { s.note = "Couldn't read $dir/hidden, so nothing is hidden"; s.note_bad = true }
     s.tick(std.time.wall_ns() / 1000000000)
     for j in std.mem.replace(mut s.outbox, []) { let _ = ask.send(j.clone()) }
     let spec = ui.app.WindowSpec {
@@ -117,6 +138,10 @@ fn window(args: Args, home: str, ask: std.sync.Channel<Job>, out: std.sync.Chann
                 s.poll()
             } else {
                 s.on(move msg, mut cmds)
+            }
+            if s.save {
+                s.save = false
+                if !readable || !write_hidden(dir, s.hidden) { s.note = "Couldn't write $dir/hidden, so this lasts until you quit"; s.note_bad = true }
             }
             for j in std.mem.replace(mut s.outbox, []) { let _ = ask.send(j.clone()) }
         },

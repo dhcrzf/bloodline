@@ -1,0 +1,59 @@
+/// Repositories the sidebar and the combined lists leave out. They stay one click away at the
+/// sidebar's end, and showing one by itself still works.
+namespace bloodline
+
+/// The names in the file that keeps them, one a line.
+pub fn parse_hidden(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let name = line.trim()
+        if name.contains("/") && !name.contains(" ") && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+pub fn hidden_text(names: Vec<str>) -> str { std.text.join(["$n\n" for n in names], "") }
+
+pub fn App.hides(s: App, repo: str) -> bool { s.hidden.contains(repo) }
+
+/// Whether `r` counts towards all repositories together.
+pub fn App.counts(s: App, r: Repo) -> bool { r.write && !s.hides(r.name) }
+
+/// The hidden repositories this account still has.
+pub fn App.hidden_repos(s: App) -> Vec<u64> { [i for i in 0..s.repos.len() if s.hides(s.repos[i].name)] }
+
+/// Hides `repo`, or brings it back.
+fn App.hide(mut s: App, repo: str) {
+    let all = s.scope.is_empty()
+    let before = s.keys()
+    let back = s.hides(repo)
+    if back { s.hidden.retain { n => n != repo } } else { s.hidden.push(repo.clone()) }
+    s.save = true
+    s.arrange_nav()
+    if s.hidden_repos().len() == 0 { s.reveal = false }
+    s.say(if back { "$repo is back in the list" } else { "Hid $repo. It's at the end of the repositories" }, false)
+    if all {
+        // What's on screen stays until GitHub answers for the new set.
+        if s.tab != .Runs && s.lists.get_cloned(before[0]) is .Some(items) { let key = s.keys()[0].clone(); s.lists.insert(key, move items) }
+        if s.picked is .Some(x) && s.hides(x.repo) { s.unpick() }
+        s.load(true)
+        s.arrange()
+    } else if !back && s.scope == repo && !s.reveal { s.go("") }
+    s.keep_in_range()
+}
+
+/// The repository `h` hides: the one shown, or the selected item's.
+fn App.hide_this(mut s: App) {
+    let repo = if !s.scope.is_empty() { s.scope.clone() } else if s.picked is .Some(x) { x.repo.clone() } else { "" }
+    if repo.is_empty() { s.say("Pick a repository first, then hide it", false); return }
+    s.hide(repo)
+}
+
+/// Opens or closes the hidden ones at the sidebar's end.
+fn App.reveal_hidden(mut s: App) {
+    s.reveal = !s.reveal
+    s.arrange_nav()
+    // Opened, it moves up to the middle at least, so what it holds is in view.
+    if s.reveal && s.navs.find_index({ n => n.fold }) is .Some(i) { s.scroll_nav = std.f32.max(s.scroll_nav, (i + 1).to_f32() * NAV_H - Plan.of(s).body_h * 0.5) }
+    s.keep_in_range()
+}

@@ -39,15 +39,20 @@ pub enum Msg {
     Find(str)
     Value(u64, str)
     Shut
+    /// Hides a repository, or brings it back.
+    Hide(str)
+    HideThis
+    Reveal
 }
 
 /// A one-letter action, which depends on what's selected.
 @derive(Copy, Eq, Show)
 pub enum Quick { Merge, Approve, Close, Rerun }
 
-/// A sidebar row: an owner's heading, or one of their repositories.
+/// A sidebar row: an owner's heading, one of their repositories, or the fold that holds the hidden
+/// ones.
 @derive(Eq)
-pub struct NavRow { pub owner: str, pub ix: Option<u64> = .None }
+pub struct NavRow { pub owner: str, pub ix: Option<u64> = .None, pub fold: bool = false }
 
 pub struct App {
     pub pal: Palette
@@ -58,6 +63,12 @@ pub struct App {
     pub now: i64 = 0
     pub repos: Vec<Repo> = []
     pub navs: Vec<NavRow> = []
+    /// Repositories to leave out, by name.
+    pub hidden: Vec<str> = []
+    /// `hidden` changed and `main` has yet to write it down.
+    pub save: bool = false
+    /// The sidebar lists the hidden ones too, at its end.
+    pub reveal: bool = false
     /// The repository shown, empty for all of them.
     pub scope: str = ""
     pub tab: Tab = .Pulls
@@ -125,14 +136,15 @@ fn App.send(mut s: App, move j: Job) {
 fn App.run_repos(s: App) -> Vec<str> {
     if !s.scope.is_empty() { return [s.scope.clone()] }
     let out: Vec<str> = []
-    for r in s.repos { if r.write && out.len() < RUN_REPOS { out.push(r.name.clone()) } }
+    for r in s.repos { if s.counts(r) && out.len() < RUN_REPOS { out.push(r.name.clone()) } }
     out
 }
 
 /// The names under which the current view's lists are kept.
 pub fn App.keys(s: App) -> Vec<str> {
     if s.tab == .Runs { return ["runs $r" for r in s.run_repos()] }
-    ["${if s.tab == .Pulls { "pr" } else { "issue" }} ${if s.flipped { "closed" } else { "open" }} ${s.scope}"]
+    // All of them is a different list for each set that's hidden.
+    ["${if s.tab == .Pulls { "pr" } else { "issue" }} ${if s.flipped { "closed" } else { "open" }} ${if s.scope.is_empty() { std.text.join(s.hidden, " ") } else { s.scope.clone() }}"]
 }
 
 /// GitHub's search terms for the current view. All of them means every owner with a repository
@@ -143,8 +155,10 @@ pub fn App.query(s: App) -> str {
     let owners: Vec<str> = []
     for r in s.repos {
         let o = owner_of(r.name)
-        if r.write && !owners.contains(o) { q.push(" user:$o"); owners.push(o) }
+        if s.counts(r) && !owners.contains(o) { q.push(" user:$o"); owners.push(o) }
     }
+    // Left out here and not only on screen, so they don't use up the hundred.
+    for i in s.hidden_repos() { if owners.contains(owner_of(s.repos[i].name)) { q.push(" -repo:${s.repos[i].name}") } }
     q
 }
 
@@ -156,6 +170,8 @@ pub fn App.load(mut s: App, force: bool) {
         let repos = s.run_repos()
         for i in 0..repos.len() { if force || !s.lists.contains(keys[i]) { s.send(.Runs { key: keys[i].clone(), repo: repos[i].clone() }) } }
     } else if force || !s.lists.contains(keys[0]) {
+        // Without an owner the search would be all of GitHub.
+        if s.scope.is_empty() && s.repos.find_index({ r => s.counts(r) }) is .None { s.lists.insert(keys[0].clone(), []); return }
         let query = s.query()
         s.send(.List { key: keys[0].clone(), tab: s.tab, query })
     }
@@ -195,7 +211,7 @@ pub fn App.arrange(mut s: App) {
         let .Some(items) = s.lists.get_cloned(k) else { continue }
         for x in items {
             let wanted = if s.tab == .Runs { !s.flipped || x.state == "bad" } else { (x.word == "open") != s.flipped }
-            if wanted && x.matches(needle) { rows.push(x.clone()) }
+            if wanted && x.matches(needle) && !(s.scope.is_empty() && s.hides(x.repo)) { rows.push(x.clone()) }
         }
     }
     if s.tab == .Runs { rows.sort_by { a, b => b.began.cmp(a.began) } }
@@ -203,15 +219,21 @@ pub fn App.arrange(mut s: App) {
     s.keep_in_range()
 }
 
-/// Owners by their latest push, each followed by their repositories.
+/// Owners by their latest push, each followed by their repositories, and then the hidden ones.
 fn App.arrange_nav(mut s: App) {
     let owners: Vec<str> = []
     for r in s.repos { let o = owner_of(r.name); if !owners.contains(o) { owners.push(o) } }
     s.navs.clear()
     for o in owners {
+        // Hiding an owner's latest doesn't move the rest of theirs.
+        if s.repos.find_index({ r => owner_of(r.name) == o && !s.hides(r.name) }) is .None { continue }
         s.navs.push(NavRow { owner: o.clone() })
-        for i in 0..s.repos.len() { if owner_of(s.repos[i].name) == o { s.navs.push(NavRow { owner: o.clone(), ix: .Some(i) }) } }
+        for i in 0..s.repos.len() { if owner_of(s.repos[i].name) == o && !s.hides(s.repos[i].name) { s.navs.push(NavRow { owner: o.clone(), ix: .Some(i) }) } }
     }
+    let hidden = s.hidden_repos()
+    if hidden.len() == 0 { return }
+    s.navs.push(NavRow { owner: "", fold: true })
+    if s.reveal { for i in hidden { s.navs.push(NavRow { owner: "", ix: .Some(i) }) } }
 }
 
 fn within(x: f32, rows: u64, row_h: f32, view: f32) -> f32 { std.f32.max(0.0, std.f32.min(x, rows.to_f32() * row_h - view)) }
@@ -544,6 +566,9 @@ pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Find(t) => s.launch_find(t)
         .Value(i, t) => s.launch_set(i, move t)
         .Shut => s.launch_shut()
+        .Hide(name) => s.hide(name)
+        .HideThis => s.hide_this()
+        .Reveal => s.reveal_hidden()
         .Scroll(dy) => { s.scroll += dy; s.keep_in_range() }
         .ScrollNav(dy) => { s.scroll_nav += dy; s.keep_in_range() }
         .ScrollSide(dy) => { s.scroll_side += dy; s.keep_in_range() }
