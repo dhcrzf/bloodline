@@ -2,7 +2,7 @@
 
 Your GitHub pull requests, issues and workflow runs in one window, for Linux. Written in [Blood](https://github.com/anomalyco/blood) and drawn on the GPU.
 
-- Every repository you can write to at once, or one at a time
+- Every repository you can write to at once, or one at a time, without the ones you hide
 - Pull requests with their checks, conflicts, files, diff and conversation: merge, approve, comment, close, reopen
 - Issues: read, comment, close, reopen, add
 - Workflow runs with their jobs and steps, and the log of what failed, opened at the first error: run again or cancel
@@ -33,14 +33,17 @@ Needs Linux on x86-64, `gh` signed in (`gh auth login`), [Blood](https://github.
 | `m` `a` `x` | Merge, approve, close or reopen |
 | `f` | Run the failed jobs again |
 | `n` | New issue in the selected repository, or, among the workflows, run one |
+| `h` | Hide the repository shown, or the selected item's; again to unhide it |
 | `o` | Open on GitHub |
 | `r` `q` | Refresh, quit |
+
+Pointing at a repository in the sidebar offers to hide it too. Hidden ones are left out of the lists, counts and searches for all repositories, and wait under “hidden” at the sidebar's end. Their names are kept in `~/.config/bloodline/hidden`, one per line.
 
 It refreshes every 90 seconds, or every 15 while a listed workflow is running. Lists show the newest 100, and the combined workflow list covers the 12 repositories you pushed to last.
 
 ## Code
 
-`app/gh.blood` holds the requests and commands, `state.blood` handles input, `launch.blood` is the form that starts a workflow, `flow.blood` reads what a workflow file asks for, `text.blood` lays out Markdown, diffs and logs, and `view.blood` draws. Run the tests with `blood test app`.
+`app/gh.blood` holds the requests and commands, `state.blood` handles input, `launch.blood` is the form that starts a workflow, `flow.blood` reads what a workflow file asks for, `hidden.blood` keeps repositories out of the way, `text.blood` lays out Markdown, diffs and logs, and `view.blood` draws. Run the tests with `blood test app`.
 
 ## License
 

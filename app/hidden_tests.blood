@@ -1,0 +1,88 @@
+namespace bloodline
+
+fn of(repo: str, num: u64) -> Item { Item { repo: repo.clone(), ..pr(num, "Fix it") } }
+
+fn names(s: App) -> Vec<str> { [s.repos[n.ix ?? 0].name.clone() for n in s.navs if n.ix is .Some(_)] }
+
+test "a hidden repository leaves the combined lists, the counts and the searches" {
+    let s = opened([of("me/app", 7), of("org/site", 8)])
+    assert totals(s).0 == 4
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    // With an item selected, it's the item's repository.
+    press(mut w, mut s, .Down)
+    press(mut w, mut s, .Char { ch: 'h' })
+    assert s.hidden == ["me/app"] && s.save && s.picked is .None
+    assert [x.num for x in s.rows] == [8] && totals(s).0 == 2
+    // Its owner has nothing else to search, so the owner goes too.
+    assert s.query() == "is:pr is:open archived:false sort:updated-desc user:org"
+    assert s.outbox.len() == 1 && s.outbox[0].key() == s.keys()[0]
+    // An answer to the search from before changes nothing on screen.
+    s.take(Answer { key: "pr open ", done: .List { key: "pr open ", items: [of("me/app", 7)] } })
+    assert [x.num for x in s.rows] == [8]
+    s.outbox.clear()
+    s.tab = .Runs
+    s.load(true)
+    assert [j.key() for j in s.outbox] == ["runs org/site"]
+    s.launch_open()
+    assert [c.id.clone() for c in s.choices()] == ["org/site"]
+}
+
+test "an owner with other repositories is searched without the hidden one" {
+    let s = opened([])
+    s.repos.push(repo("me/other", true))
+    s.repos.push(repo("big/last", true))
+    s.hide("big/last")
+    s.hide("me/app")
+    assert names(s) == ["me/other", "big/project", "org/site"]
+    s.hide("me/app")
+    s.hide("big/last")
+    let _ = s.repos.pop()?
+    s.hide("me/other")
+    s.hide("gone/away")
+    assert s.query() == "is:pr is:open archived:false sort:updated-desc user:me user:org -repo:me/other"
+    s.scope = "me/other"
+    assert s.query().ends_with("sort:updated-desc repo:me/other") && s.keys() == ["pr open me/other"]
+}
+
+test "hiding everything asks GitHub for nothing" {
+    let s = opened([of("me/app", 7)])
+    s.hide("me/app")
+    s.outbox.clear()
+    s.pending.clear()
+    s.hide("org/site")
+    assert s.rows.len() == 0 && s.outbox.len() == 0 && !s.loading()
+}
+
+test "hidden ones wait at the sidebar's end, and come back with the mouse" {
+    let s = opened([of("me/app", 7), of("org/site", 8)])
+    let w = ui.Scene.open<Msg>(2048, s.w, s.h)
+    defer w.close()
+    show_frame(mut w, s)
+    let rows = ui.key("root").child("body").child("nav").child("rows")
+    // The button is there once the pointer is on the row. Rows: all, me, me/app.
+    assert w.rect_of(rows.index(2).child("hide")) is .None
+    let .Some(r) = w.rect_of(rows.index(2)) else { assert false; return }
+    send(mut w, mut s, .Move { x: r.x + 60.0, y: r.y + 10.0 })
+    click(mut w, mut s, rows.index(2).child("hide"))
+    assert s.hidden == ["me/app"] && s.scope.is_empty()
+    // Then: all, big, big/project, org, org/site, the fold.
+    assert names(s) == ["big/project", "org/site"]
+    click(mut w, mut s, rows.index(5))
+    assert s.reveal && names(s) == ["big/project", "org/site", "me/app"]
+    click(mut w, mut s, rows.index(6))
+    assert s.scope == "me/app"
+    // Shown by itself, it's all there, and `h` brings it back.
+    assert s.keys() == ["pr open me/app"]
+    press(mut w, mut s, .Char { ch: 'h' })
+    assert s.hidden.len() == 0 && !s.reveal && names(s) == ["me/app", "big/project", "org/site"] && s.scope == "me/app"
+    // Hiding the one that's shown goes back to all of them.
+    press(mut w, mut s, .Char { ch: 'h' })
+    assert s.scope.is_empty() && [x.num for x in s.rows] == [8]
+}
+
+test "the file of hidden repositories survives editing by hand" {
+    assert parse_hidden("me/app\n\n  org/site \nme/app\nnot a repo/x\nnonsense\n") == ["me/app", "org/site"]
+    assert parse_hidden(hidden_text(["me/app", "org/site"])) == ["me/app", "org/site"] && hidden_text([]) == ""
+}

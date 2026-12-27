@@ -88,7 +88,7 @@ pub fn App.choices(s: App) -> Vec<Choice> {
     let l = s.launch
     let all: Vec<Choice> = []
     match l.stage {
-        .Repo => for r in s.repos { if r.write { all.push(Choice { id: r.name.clone(), text: r.name.clone() }) } }
+        .Repo => for r in s.repos { if s.counts(r) { all.push(Choice { id: r.name.clone(), text: r.name.clone() }) } }
         .Flow => for f in l.flows.list { all.push(Choice { id: f.file.clone(), text: f.name.clone(), note: if f.name == f.file { "" } else { f.file.clone() } }) }
         .Branch => for b in l.flows.branches { all.push(Choice { id: b.clone(), text: b.clone(), note: if b == l.flows.branch { "default" } else { "" } }) }
         .Choice { ix } => {

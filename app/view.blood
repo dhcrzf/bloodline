@@ -143,6 +143,7 @@ fn shortcuts(s: App, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'a' }, ui.Mods {}, .Default(.Approve))
     v.key(.Char { ch: 'x' }, ui.Mods {}, .Default(.Close))
     v.key(.Char { ch: 'f' }, ui.Mods {}, .Default(.Rerun))
+    v.key(.Char { ch: 'h' }, ui.Mods {}, .HideThis)
     v.key(.Char { ch: 'o' }, ui.Mods {}, .Browse)
     v.key(.Char { ch: 'r' }, ui.Mods {}, .Refresh)
     v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
@@ -264,16 +265,34 @@ fn sidebar(s: App, w: f32, h: f32, t: Type, mut v: ui.View<Msg>) {
                     continue
                 }
                 let n = s.navs[i - 1]
+                if n.fold {
+                    v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, false, mut v) }) { mut v =>
+                        v.on_click(.Reveal)
+                        v.text_box("fold", "${s.hidden_repos().len()} hidden  ${if s.reveal { "▾" } else { "▸" }}", .Fill, .Fixed(18.0), t.faint)
+                    }
+                    continue
+                }
                 match n.ix {
                     .None => v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => v.text_box("owner", n.owner, .Fill, .Fixed(18.0), t.faint) }
                     .Some(ix) => {
                         let r = s.repos[ix]
+                        let gone = s.hides(r.name)
+                        // The hidden ones have no owner's heading above them.
+                        let name = if gone { "${short(r.name)} · ${owner_of(r.name)}" } else { short(r.name) }
+                        let over = v.hover_within(v.scope_id().index(i))
                         v.row_ix(i, ui.Box { h: .Fixed(NAV_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0), style: row_style(p, s.scope == r.name, mut v) }) { mut v =>
                             v.on_click(.Scope(r.name.clone()))
                             mark(p, "state", r.state, mut v)
+                            // Under the pointer, the counts make room for a button.
+                            if over {
+                                let act = if gone { "Unhide" } else { "Hide" }
+                                v.text_box("name", clip(name, fits(w - PAD * 2.0 - 32.0 - (act.len().to_f32() * 7.2 + 20.0))), .Fill, .Fixed(18.0), if r.write && !gone { t.text } else { t.dim })
+                                chip(p, "hide", act, true, mut v, .Hide(r.name.clone()))
+                                return
+                            }
                             let open = if r.prs + r.issues > 0 { "${r.prs} · ${r.issues}" } else { "" }
                             let open_w = letters(open).to_f32() * 7.5 + 2.0
-                            v.text_box("name", clip(short(r.name), fits(w - PAD * 2.0 - 32.0 - open_w)), .Fill, .Fixed(18.0), if r.write { t.text } else { t.dim })
+                            v.text_box("name", clip(name, fits(w - PAD * 2.0 - 32.0 - open_w)), .Fill, .Fixed(18.0), if r.write && !gone { t.text } else { t.dim })
                             v.text_box("open", open, .Fixed(open_w), .Fixed(18.0), t.dim_right)
                         }
                     }
@@ -289,7 +308,7 @@ fn sidebar(s: App, w: f32, h: f32, t: Type, mut v: ui.View<Msg>) {
 fn totals(s: App) -> (u64, u64) {
     let prs: u64 = 0
     let issues: u64 = 0
-    for r in s.repos { if (s.scope.is_empty() && r.write) || r.name == s.scope { prs += r.prs; issues += r.issues } }
+    for r in s.repos { if (s.scope.is_empty() && s.counts(r)) || r.name == s.scope { prs += r.prs; issues += r.issues } }
     (prs, issues)
 }
 
@@ -676,7 +695,7 @@ fn footer(s: App, t: Type, mut v: ui.View<Msg>) {
     rule(p, "r4", mut v)
     v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         if !s.note.is_empty() { v.text_box("note", clip(s.note, fits(s.w - 40.0)), .Fill, .Fixed(18.0), if s.note_bad { t.del } else { t.text }); return }
-        let hints: Vec<(str, str)> = if s.launch.is_open() { [("↑↓", "move"), ("Enter", if s.launch.stage == .Form { "change or run" } else { "pick" }), ("Esc", "back")] } else { [("↑↓", "select"), ("[ ]", "repository"), ("1 2 3", "list"), ("/", "filter"), ("s", "closed"), ("c", "comment"), ("m", "merge"), ("a", "approve"), ("x", "close"), ("d", "diff or log"), ("f", "run again"), ("n", "new issue or run"), ("o", "open on GitHub"), ("q", "quit")] }
+        let hints: Vec<(str, str)> = if s.launch.is_open() { [("↑↓", "move"), ("Enter", if s.launch.stage == .Form { "change or run" } else { "pick" }), ("Esc", "back")] } else { [("↑↓", "select"), ("[ ]", "repository"), ("1 2 3", "list"), ("/", "filter"), ("s", "closed"), ("c", "comment"), ("m", "merge"), ("a", "approve"), ("x", "close"), ("d", "diff or log"), ("f", "run again"), ("n", "new issue or run"), ("h", "hide repository"), ("o", "open on GitHub"), ("q", "quit")] }
         let used: f32 = PAD * 2.0
         for i in 0..hints.len() {
             used += (letters(hints[i].0) + hints[i].1.len()).to_f32() * 6.6 + 24.0
