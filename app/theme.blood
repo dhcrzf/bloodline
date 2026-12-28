@@ -18,8 +18,14 @@ pub struct Palette {
     pub link: ui.Color
 }
 
-/// What a theme without a real red gets for failures. Everything else follows the theme, gray or not.
+/// What a theme without a real red gets for failures. A gray theme gets a real green and yellow too,
+/// so how something went shows in color. Everything else follows the theme, gray or not.
 const BLOOD: u32 = 0xF0384A
+const GREEN: u32 = 0x5FC96B
+const YELLOW: u32 = 0xF0C24B
+/// The same two, dark enough to read on a light background.
+const GREEN_ON_LIGHT: u32 = 0x2A7F3B
+const YELLOW_ON_LIGHT: u32 = 0x946800
 
 /// `#RRGGBB` for `key` in a theme's `colors.toml`.
 pub fn theme_color(toml: str, key: str) -> Option<u32> {
@@ -48,9 +54,19 @@ pub fn chroma(rgb: u32) -> u32 {
     std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
 }
 
+/// The theme's `key`, or `spare` when it has none or one within `gray` of gray.
+pub fn colorful(toml: str, key: str, gray: u32, spare: u32) -> u32 {
+    let own = theme_color(toml, key) ?? spare
+    if chroma(own) < gray { spare } else { own }
+}
+
+/// Whether a color is nearer white than black.
+pub fn is_light(rgb: u32) -> bool { ((rgb >> 16) & 255) + ((rgb >> 8) & 255) + (rgb & 255) > 382 }
+
 pub fn Palette.from_theme(toml: str) -> Palette {
-    let red = theme_color(toml, "red") ?? BLOOD
-    let bg = ui.Color.from_rgb(theme_color(toml, "background") ?? 0x0E0D0F, 1.0)
+    let back = theme_color(toml, "background") ?? 0x0E0D0F
+    let light = is_light(back)
+    let bg = ui.Color.from_rgb(back, 1.0)
     let fg = ui.Color.from_rgb(theme_color(toml, "foreground") ?? 0xE6E1E3, 1.0)
     Palette {
         bg
@@ -59,9 +75,10 @@ pub fn Palette.from_theme(toml: str) -> Palette {
         text: fg
         dim: ui.Color.over_srgb(bg, fg, 0.62)
         faint: ui.Color.over_srgb(bg, fg, 0.40)
-        bad: ui.Color.from_rgb(if chroma(red) < 48 { BLOOD } else { red }, 1.0)
-        good: ui.Color.from_rgb(theme_color(toml, "green") ?? 0x8FBF8A, 1.0)
-        busy: ui.Color.from_rgb(theme_color(toml, "yellow") ?? 0xDDB878, 1.0)
+        bad: ui.Color.from_rgb(colorful(toml, "red", 48, BLOOD), 1.0)
+        // Lower than for red: plenty of themes have a soft green or yellow of their own.
+        good: ui.Color.from_rgb(colorful(toml, "green", 16, if light { GREEN_ON_LIGHT } else { GREEN }), 1.0)
+        busy: ui.Color.from_rgb(colorful(toml, "yellow", 16, if light { YELLOW_ON_LIGHT } else { YELLOW }), 1.0)
         link: ui.Color.from_rgb(theme_color(toml, "blue") ?? 0x7FA8D9, 1.0)
     }
 }

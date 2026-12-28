@@ -60,3 +60,12 @@ test "gh's complaint is the first thing it said" {
     assert complaint("\ngh: Not Found (HTTP 404)\nmore\n") == "Not Found (HTTP 404)"
     assert complaint("") == "gh stopped without saying why"
 }
+
+test "a gray theme still gets colors for how things went, a soft one keeps its own" {
+    let gray = "background = \"#101010\"\ngreen = \"#E4E4E4\"\nyellow = \"#BFBFBF\"\n"
+    assert colorful(gray, "green", 16, 0x5FC96B) == 0x5FC96B
+    assert colorful(gray, "yellow", 16, 0xF0C24B) == 0xF0C24B
+    assert colorful("green = \"#92a593\"\n", "green", 16, 0x5FC96B) == 0x92A593
+    assert colorful("", "green", 16, 0x5FC96B) == 0x5FC96B
+    assert is_light(0xFFFFFF) && !is_light(0x101010)
+}
